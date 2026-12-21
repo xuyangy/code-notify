@@ -387,28 +387,139 @@ export PYTHONDONTWRITEBYTECODE=1
 
 source "$ROOT_DIR/lib/code-notify/utils/tmux.sh"
 
+# Process table for the resolver tests: "pid|ppid|tty|command". The mock
+# answers only the exact query shapes the resolver uses, so a changed query
+# fails the tests instead of being answered. comm is the command's first word,
+# as ps reports the executable.
+resolver_ps_table=""
+ps() {
+    local pid="${*: -1}" row rest ppid tty command
+    row=$(printf '%s\n' "$resolver_ps_table" | grep "^$pid|") || return 1
+    rest="${row#*|}"
+    ppid="${rest%%|*}"; rest="${rest#*|}"
+    tty="${rest%%|*}"; command="${rest#*|}"
+    case "$*" in
+        "-o command= -p $pid") printf '%s\n' "$command" ;;
+        "-o ppid= -o tty= -o comm= -p $pid") printf '%5s %s %s\n' "$ppid" "$tty" "${command%% *}" ;;
+        "-o ppid= -p $pid") printf '%5s\n' "$ppid" ;;
+        *) printf 'unexpected ps query: %s\n' "$*" >&2; return 1 ;;
+    esac
+}
+# The pane the hook claims ($TMUX_PANE=%3): root process 50 on /dev/ttys002.
+resolver_pane_info="50 /dev/ttys002"
+tmux() {
+    if [[ "$*" == "display-message -p -t %3 #{pane_pid} #{pane_tty}" ]]; then
+        [[ -n "$resolver_pane_info" ]] || return 1
+        printf '%s\n' "$resolver_pane_info"
+        return 0
+    fi
+    command tmux "$@"
+}
+resolve_agent() {
+    ( TMUX_PANE="%3" tmux_agent_exit_resolve_pid "$@" )
+}
+
 # A hook launcher commonly has `codex` in its `sh -c` command line. The exit
 # tracker must skip that short-lived wrapper and retain the actual agent parent.
-resolved_agent_pid=$( (
-    ps() {
-        # ppid+comm and command are queried separately; answer each shape.
-        if [[ "$*" == *command=* ]]; then
-            case "${*: -1}" in
-                100) printf '%s\n' '/bin/sh -c notifier.sh stop codex' ;;
-                200) printf '%s\n' '/usr/local/bin/codex --resume' ;;
-            esac
-        else
-            case "${*: -1}" in
-                100) printf '%s\n' '  200 /bin/sh' ;;
-                200) printf '%s\n' '    1 /usr/local/bin/codex' ;;
-            esac
-        fi
-    }
-    tmux_agent_exit_resolve_pid codex 100
-) )
+resolver_ps_table="100|200|ttys002|/bin/sh -c notifier.sh stop codex
+200|50|ttys002|/usr/local/bin/codex --resume
+50|1|ttys002|-zsh"
+resolved_agent_pid=$(resolve_agent codex 100)
 [[ "$resolved_agent_pid" == "200" ]] \
     || fail "agent exit tracker should skip a shell wrapper (got: $resolved_agent_pid)"
 pass "agent exit tracker resolves the real agent process"
+
+# The terminal alone proves ownership: this Codex is not under the pane root
+# (ppid 1), but it runs on the pane's tty. Linux names it pts/N.
+resolver_ps_table="100|210|pts/7|/bin/sh -c notifier.sh stop codex
+210|1|pts/7|/usr/local/bin/codex"
+resolved_agent_pid=$(resolver_pane_info="50 /dev/pts/7" resolve_agent codex 100)
+[[ "$resolved_agent_pid" == "210" ]] \
+    || fail "agent exit tracker should accept a Codex process on the pane's tty (got: $resolved_agent_pid)"
+pass "agent exit tracker accepts a Codex process on the pane's tty"
+
+# Codex can run hooks from its shared app-server daemon. The daemon's command
+# line names codex, but it has no terminal and is not under the pane: status 2.
+resolver_ps_table="100|300|??|/bin/sh -c notifier.sh stop codex
+300|1|??|/usr/local/bin/codex app-server --managed-daemon"
+resolver_status=0
+resolved_agent_pid=$(resolve_agent codex 100) || resolver_status=$?
+[[ "$resolver_status" == "2" && -z "$resolved_agent_pid" ]] \
+    || fail "agent exit tracker should reject a Codex daemon outside the pane with status 2 (got: $resolver_status '$resolved_agent_pid')"
+pass "agent exit tracker rejects a Codex daemon outside the pane"
+
+# A Codex process in another pane (another terminal, another root) is
+# rejected too: its exit says nothing about this window.
+resolver_ps_table="100|400|ttys009|/bin/sh -c notifier.sh stop codex
+400|90|ttys009|/usr/local/bin/codex
+90|1|ttys009|-zsh"
+resolver_status=0
+resolved_agent_pid=$(resolve_agent codex 100) || resolver_status=$?
+[[ "$resolver_status" == "2" ]] \
+    || fail "agent exit tracker should reject a Codex process in another pane with status 2 (got: $resolver_status '$resolved_agent_pid')"
+pass "agent exit tracker rejects a Codex process in another pane"
+
+# Under the pane's root but with no terminal (a detached helper, say):
+# descent from #{pane_pid} is enough.
+resolver_ps_table="100|500|??|/bin/sh -c notifier.sh stop codex
+500|60|??|/usr/local/bin/codex
+60|50|ttys002|node /usr/local/bin/codex
+50|1|ttys002|-zsh"
+resolved_agent_pid=$(resolve_agent codex 100)
+[[ "$resolved_agent_pid" == "500" ]] \
+    || fail "agent exit tracker should accept a Codex process under the pane root (got: $resolved_agent_pid)"
+pass "agent exit tracker accepts a Codex process under the pane root"
+
+# Without a readable pane, ownership is unknown, not disproved: status 1.
+resolver_ps_table="100|200|ttys002|/bin/sh -c notifier.sh stop codex
+200|50|ttys002|/usr/local/bin/codex
+50|1|ttys002|-zsh"
+resolver_status=0
+resolved_agent_pid=$(resolver_pane_info="" resolve_agent codex 100) || resolver_status=$?
+[[ "$resolver_status" == "1" ]] \
+    || fail "agent exit tracker should report unknown ownership when the pane cannot be read (got: $resolver_status '$resolved_agent_pid')"
+pass "agent exit tracker treats an unreadable pane as unknown"
+
+# A failed parent lookup mid-walk is unknown too.
+resolver_ps_table="100|600|??|/bin/sh -c notifier.sh stop codex
+600|61|??|/usr/local/bin/codex"
+resolver_status=0
+resolved_agent_pid=$(resolve_agent codex 100) || resolver_status=$?
+[[ "$resolver_status" == "1" ]] \
+    || fail "agent exit tracker should report unknown ownership on a failed lookup (got: $resolver_status '$resolved_agent_pid')"
+pass "agent exit tracker treats a failed parent lookup as unknown"
+
+# The pane check is Codex-only: other agents keep the plain ancestor match.
+resolver_ps_table="100|700|??|/bin/sh -c notifier.sh stop claude
+700|1|??|/usr/local/bin/claude"
+resolved_agent_pid=$(resolve_agent claude 100)
+[[ "$resolved_agent_pid" == "700" ]] \
+    || fail "agent exit tracker should keep the plain match for Claude (got: $resolved_agent_pid)"
+pass "agent exit tracker keeps the plain match for non-Codex agents"
+
+# Tracking: a Codex process shown outside the pane drops a PID recorded
+# earlier (it may belong to another agent in this window, whose exit cleanup
+# would wipe this event's badge); an unknown result keeps it.
+track_with_resolver_status() (
+    local log="$1" status="$2"
+    tmux() { printf '%s\n' "$*" >> "$log"; }
+    tmux_agent_exit_resolve_pid() { return "$status"; }
+    tmux_agent_exit_schedule_sweep() { :; }
+    unset CODE_NOTIFY_TMUX_AGENT_PID
+    TMUX_AGENT_EXIT_POLL_SECONDS=5 CODE_NOTIFY_TMUX_AGENT_NAME=codex tmux_agent_exit_track "@2"
+)
+track_log="$test_dir/track-untrack.log"
+: > "$track_log"
+track_with_resolver_status "$track_log" 2
+[[ "$(cat "$track_log")" == "set-option -wu -t @2 @code_notify_agent_pid" ]] \
+    || fail "tracking should drop the recorded PID for a Codex process outside the pane (got: $(cat "$track_log"))"
+: > "$track_log"
+track_with_resolver_status "$track_log" 1
+[[ ! -s "$track_log" ]] \
+    || fail "tracking should keep the recorded PID when ownership is unknown (got: $(cat "$track_log"))"
+pass "agent exit tracking drops a stale owner only for a Codex process outside the pane"
+unset -f ps tmux resolve_agent track_with_resolver_status
+unset resolver_ps_table resolver_pane_info resolver_status track_log
 
 export TMUX="$test_dir/sock,12345,0"
 export TMUX_PANE="%3"

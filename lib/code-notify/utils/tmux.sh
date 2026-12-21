@@ -1153,16 +1153,23 @@ tmux_running_enabled() {
 # actually owns the configured agent command. Once that process exits, the
 # tmux marker is no longer meaningful even if the agent did not emit Stop
 # (for example /exit, Ctrl-C, or a terminal close).
+#
+# A Codex match must also belong to the hook's own pane (see
+# tmux_agent_pid_in_pane): Codex can run hooks from its shared app-server
+# daemon, whose command line names codex but which belongs to no pane.
+# Returns 2 when a Codex process was found and shown to be outside the pane,
+# and 1 when no agent process was found or ownership could not be checked.
 tmux_agent_exit_resolve_pid() {
-    local agent="$1" pid="$2" info parent executable command hops=0
+    local agent="$1" pid="$2" info parent tty executable command hops=0
     [[ "$agent" =~ ^(claude|codex|gemini|antigravity|agy|opencode)$ ]] || return 1
     [[ "$pid" =~ ^[0-9]+$ ]] || return 1
     while [[ "$pid" =~ ^[0-9]+$ ]] && (( hops < 12 )); do
-        # ppid+comm come from one call (a space-embedding comm — an app
-        # bundle path — would shift a combined three-field read); command
-        # gets its own call so its embedded spaces cannot collide either.
-        info=$(ps -o ppid= -o comm= -p "$pid" 2>/dev/null) || return 1
-        read -r parent executable <<< "$info"
+        # ppid+tty+comm come from one call, comm last (a space-embedding
+        # comm — an app bundle path — would otherwise shift the fields);
+        # command gets its own call so its embedded spaces cannot collide
+        # either.
+        info=$(ps -o ppid= -o tty= -o comm= -p "$pid" 2>/dev/null) || return 1
+        read -r parent tty executable <<< "$info"
         executable="${executable%% *}"
         command=$(ps -o command= -p "$pid" 2>/dev/null) || return 1
         # A hook command is commonly run as `sh -c ... codex`; its command
@@ -1173,7 +1180,13 @@ tmux_agent_exit_resolve_pid() {
         esac
         case "$agent" in
             claude) [[ "$command" == *claude* || "$command" == *Claude* ]] && { printf '%s' "$pid"; return 0; } ;;
-            codex) [[ "$command" == *codex* || "$command" == *Codex* ]] && { printf '%s' "$pid"; return 0; } ;;
+            codex)
+                if [[ "$command" == *codex* || "$command" == *Codex* ]]; then
+                    tmux_agent_pid_in_pane "$pid" "$tty" || return $?
+                    printf '%s' "$pid"
+                    return 0
+                fi
+                ;;
             gemini) [[ "$command" == *gemini* || "$command" == *Gemini* ]] && { printf '%s' "$pid"; return 0; } ;;
             antigravity|agy) [[ "$command" == *antigravity* || "$command" == *Antigravity* || "$command" == *agy* ]] && { printf '%s' "$pid"; return 0; } ;;
             # The notifier is spawned by the plugin, which runs inside the
@@ -1185,6 +1198,40 @@ tmux_agent_exit_resolve_pid() {
         pid="$parent"
         hops=$((hops + 1))
     done
+    return 1
+}
+
+# Whether agent process $1, whose terminal ps reported as $2, runs in the
+# hook's pane ($TMUX_PANE). It does when its terminal is the pane's tty, or
+# when it descends from the pane's root process. A process outside the pane
+# (a daemon, or a process in another pane) is rejected: its exit says nothing
+# about this window. Its ancestors are outside the pane too, so the caller
+# stops walking. Returns 2 when the process is shown to be outside the pane,
+# and 1 when a lookup fails and ownership is unknown.
+tmux_agent_pid_in_pane() {
+    local pid="$1" tty="$2" info pane_pid pane_tty parent hops=0
+    local pane_re='^%[0-9]+$'
+    [[ "${TMUX_PANE:-}" =~ $pane_re ]] || return 1
+    info=$(tmux display-message -p -t "$TMUX_PANE" '#{pane_pid} #{pane_tty}' 2>/dev/null) || return 1
+    read -r pane_pid pane_tty <<< "$info"
+    [[ "$pane_pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    # ps prints ?? (macOS) or ? (Linux) for a process with no terminal.
+    if [[ -n "$pane_tty" && -n "$tty" && "$tty" != "?" && "$tty" != "??" &&
+        "${pane_tty#/dev/}" == "${tty#/dev/}" ]]; then
+        return 0
+    fi
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    while (( hops < 32 )); do
+        [[ "$pid" == "$pane_pid" ]] && return 0
+        # Reached the root without passing the pane: shown outside.
+        (( pid <= 1 )) && return 2
+        parent=$(ps -o ppid= -p "$pid" 2>/dev/null) || return 1
+        parent="${parent//[[:space:]]/}"
+        [[ "$parent" =~ ^[0-9]+$ && "$parent" != "$pid" ]] || return 1
+        pid="$parent"
+        hops=$((hops + 1))
+    done
+    # Running out of hops proves nothing.
     return 1
 }
 
@@ -1214,7 +1261,15 @@ tmux_agent_exit_track() {
     if [[ "${CODE_NOTIFY_TMUX_AGENT_PID:-}" =~ ^[1-9][0-9]*$ ]]; then
         pid="$CODE_NOTIFY_TMUX_AGENT_PID"
     else
-        pid=$(tmux_agent_exit_resolve_pid "${CODE_NOTIFY_TMUX_AGENT_NAME:-}" "${PPID:-}") || return 0
+        pid=$(tmux_agent_exit_resolve_pid "${CODE_NOTIFY_TMUX_AGENT_NAME:-}" "${PPID:-}") || {
+            # Status 2: the hook came from a Codex process outside this pane
+            # (its shared daemon, say). A PID recorded earlier may belong to
+            # a different agent in this window, whose exit cleanup would then
+            # wipe this event's badge: drop it. Other failures keep it, as
+            # synthetic runs and failed lookups rely on the recorded owner.
+            (( $? == 2 )) && tmux set-option -wu -t "$window_id" @code_notify_agent_pid 2>/dev/null
+            return 0
+        }
     fi
     tmux set-option -w -t "$window_id" @code_notify_agent_pid "$pid" 2>/dev/null || return 0
     tmux_agent_exit_schedule_sweep

@@ -2,6 +2,17 @@
 
 # Environment detection utilities
 
+codex_auto_review_filter_enabled() {
+    [[ "${CODE_NOTIFY_CODEX_SUPPRESS_AUTO_REVIEW:-}" == "true" ]]
+}
+
+# Check for our dispatcher even when a running Codex session still has a
+# cached hook list. A user's own notify.sh can take the same arguments.
+codex_question_hook_installed() {
+    local file="${CODEX_HOME:-$HOME/.codex}/hooks.json"
+    grep -Eq '(code-notify/[^"]*notifier\.sh|\.claude/notifications/notify\.sh) Question codex"' "$file" 2>/dev/null
+}
+
 # Detect Claude Code installation
 detect_claude_code() {
     # Check common locations for Claude hooks

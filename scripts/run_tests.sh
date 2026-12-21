@@ -306,6 +306,13 @@ else
     test_fail "codex payload parsing failed"
 fi
 
+test_start "Codex question hook upgrades"
+if run_test_script tests/test-codex-question-upgrade.sh; then
+    test_pass
+else
+    test_fail "Codex question hook upgrade failed"
+fi
+
 # Test 14b: Antigravity (agy) event payloads map to the right notifications
 test_start "antigravity payload parsing"
 if run_test_script tests/test-antigravity-notify.sh; then

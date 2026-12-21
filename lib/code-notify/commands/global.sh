@@ -445,6 +445,8 @@ enable_single_tool() {
 
     if [[ "$tool" == "claude" ]] && claude_global_hooks_need_repair; then
         needs_repair=0
+    elif [[ "$tool" == "codex" ]] && ! has_codex_question_hooks; then
+        needs_repair=0
     fi
 
     # Check if already enabled. Antigravity is exempt: re-running
@@ -629,6 +631,15 @@ show_container_agent_status() {
     return 0
 }
 
+show_codex_auto_review_filter() {
+    local state=off
+    if codex_auto_review_filter_enabled; then
+        state=on
+    fi
+    echo "     Codex Auto-review filter: $state (CODE_NOTIFY_CODEX_SUPPRESS_AUTO_REVIEW=true to enable)"
+    echo "     When enabled, it can hide approvals handed back to you. Outside tmux there is no fallback alert."
+}
+
 # Show current status
 show_status() {
     local arg
@@ -684,9 +695,17 @@ show_status() {
             else
                 echo "     Approval alerts: disabled (run 'cn alerts add permission_prompt && cn on codex')"
             fi
+            if ! is_notify_type_enabled "ask_user"; then
+                echo "     Question alerts: disabled (run 'cn alerts add ask_user')"
+            elif has_codex_question_hooks; then
+                echo "     Question alerts: enabled for blocking and asynchronous questions"
+            else
+                echo "     Question alerts: run 'cn on codex' to install the question hooks"
+            fi
         else
             echo "  ${MUTE} Codex: ${DIM}DISABLED${RESET}"
         fi
+        show_codex_auto_review_filter
     else
         echo "  ${DIM}- Codex: not installed${RESET}"
     fi
@@ -1936,7 +1955,9 @@ show_alerts_status() {
     echo "  Matcher: ${CYAN}$current${RESET}"
     echo ""
 
-    echo "  Claude Notification subtypes:"
+    echo "  Notification alerts:"
+    show_codex_auto_review_filter
+    echo "    ${CHECK_MARK} ${GREEN}stop${RESET} - Task complete for enabled tools (cn alerts persist add stop)"
     if is_notify_type_enabled "idle_prompt"; then
         echo "    ${CHECK_MARK} ${GREEN}idle_prompt${RESET} - Claude/Gemini idle prompt; tmux-only idle reminder for Codex/Antigravity/opencode"
     else
@@ -1962,7 +1983,7 @@ show_alerts_status() {
     fi
 
     if is_notify_type_enabled "ask_user"; then
-        echo "    ${CHECK_MARK} ${GREEN}ask_user${RESET} - AI asks a question (immediate notification)"
+        echo "    ${CHECK_MARK} ${GREEN}ask_user${RESET} - Claude or Codex asks a question"
     else
         echo "    ${MUTE} ${DIM}ask_user${RESET}"
     fi
@@ -2002,19 +2023,19 @@ show_alerts_status() {
     echo ""
     info "Examples:"
     echo "  ${CYAN}cn alerts add permission_prompt${RESET}   # Also notify on tool permission requests"
-    echo "  ${CYAN}cn alerts add ask_user${RESET}            # Notify immediately when Claude asks a question"
+    echo "  ${CYAN}cn alerts add ask_user${RESET}            # Claude and Codex questions"
     echo "  ${CYAN}cn alerts add SubagentStop${RESET}        # Notify when Claude subagents finish"
     echo "  ${CYAN}cn alerts add auth_success${RESET}        # Also notify on auth success"
     echo "  ${CYAN}cn alerts remove permission_prompt${RESET} # Stop permission notifications"
     echo "  ${CYAN}cn alerts reset${RESET}                   # Back to idle_prompt only"
     echo ""
-    dim "Alert-type matching applies to Claude Code, Codex PermissionRequest, Gemini CLI, Antigravity PreToolUse hooks, and opencode permission/question events."
+    dim "Alert-type matching applies to Claude Code, Codex, Gemini CLI, Antigravity and opencode."
     dim "Claude agent/team events are separate hooks and are opt-in."
     dim "For Codex, permission_prompt controls approval/edit PermissionRequest hooks; idle_prompt only gates the tmux-derived post-completion reminder."
     dim "For Antigravity, permission_prompt controls the run_command approval banner (PreToolUse); it takes effect immediately, no reinstall."
     dim "For opencode, permission_prompt and elicitation_dialog gate approval and question alerts separately; idle_prompt gates the same tmux-derived reminder."
     echo ""
-    dim "After changing, run 'cn on' to apply the new settings (Antigravity alert changes apply immediately)."
+    dim "Codex question alerts apply immediately once installed with 'cn on codex'. Run 'cn on' to refresh other managed hooks."
 }
 
 # Show available alert types
@@ -2024,7 +2045,7 @@ show_available_alert_types() {
     echo "  ${CYAN}permission_prompt${RESET}  - AI needs tool permission (can be noisy)"
     echo "  ${CYAN}auth_success${RESET}       - Authentication success"
     echo "  ${CYAN}elicitation_dialog${RESET} - MCP tool input needed"
-    echo "  ${CYAN}ask_user${RESET}           - AI asks a question (immediate PreToolUse notification)"
+    echo "  ${CYAN}ask_user${RESET}           - Claude or Codex asks a question"
     echo ""
     echo "Claude agent/team hook events:"
     echo "  ${CYAN}SubagentStart${RESET}      - A Claude subagent started"
@@ -2046,6 +2067,11 @@ add_alert_type() {
         echo ""
         show_available_alert_types
         return 1
+    fi
+
+    if [[ "$type" == "ask_user" && -f "$CODEX_HOOKS_FILE" ]] &&
+        ! has_codex_question_hooks && is_codex_enabled; then
+        info "Run ${CYAN}cn on codex${RESET} once to install Codex question hooks, then review them in /hooks"
     fi
 
     if is_notify_type_enabled "$type"; then
@@ -2119,6 +2145,8 @@ show_alerts_help() {
     echo "  persist        Keep selected alerts visible until closed (see: cn alerts persist help)"
     echo ""
     show_available_alert_types
+    echo ""
+    show_codex_auto_review_filter
     echo ""
     echo "Examples:"
     echo "  cn alerts                        # Show current config"

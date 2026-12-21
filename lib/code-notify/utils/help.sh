@@ -73,7 +73,12 @@ ${BOLD}ALERT TYPES:${RESET}
 
     Notification types: ${CYAN}idle_prompt${RESET} (default), ${CYAN}permission_prompt${RESET}, ${CYAN}auth_success${RESET}, ${CYAN}elicitation_dialog${RESET}, ${CYAN}ask_user${RESET}
     Claude events: ${CYAN}SubagentStart${RESET}, ${CYAN}SubagentStop${RESET}, ${CYAN}TeammateIdle${RESET}, ${CYAN}TaskCreated${RESET}, ${CYAN}TaskCompleted${RESET}
-    Note: alert-type matching applies to Claude Code, Codex PermissionRequest,
+    Use ask_user for Claude and Codex questions. Run cn on codex once to
+    install the question hooks, then review them in /hooks.
+    CODE_NOTIFY_CODEX_SUPPRESS_AUTO_REVIEW=true filters likely automatic
+    approvals (off by default). This can hide requests handed back to you.
+    Outside tmux there is no fallback alert.
+    Note: alert-type matching applies to Claude Code, Codex approvals and questions,
           Gemini CLI, Antigravity PreToolUse hooks, and opencode
           permission/question events. Codex has no native idle_prompt hook,
           and neither do Antigravity or opencode; with idle_prompt enabled,

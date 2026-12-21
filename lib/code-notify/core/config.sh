@@ -41,7 +41,7 @@ CLAUDE_EVENT_ALERT_TYPES="SubagentStart|SubagentStop|TeammateIdle|TaskCreated|Ta
 # - permission_prompt: AI needs permission to use a tool
 # - auth_success: Authentication success notifications
 # - elicitation_dialog: MCP tool input needed
-# - ask_user: AI is asking a question via AskUserQuestion (immediate PreToolUse notification)
+# - ask_user: Claude AskUserQuestion and Codex blocking or asynchronous questions
 # - SubagentStart/SubagentStop: Claude Code subagent lifecycle events
 # - TeammateIdle: Claude Code teammate waiting for input
 # - TaskCreated/TaskCompleted: Claude Code agent-team task lifecycle events
@@ -50,6 +50,8 @@ CLAUDE_EVENT_ALERT_TYPES="SubagentStart|SubagentStop|TeammateIdle|TaskCreated|Ta
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 CODEX_CONFIG_FILE="$CODEX_HOME/config.toml"
 CODEX_HOOKS_FILE="$CODEX_HOME/hooks.json"
+CODEX_QUESTION_MATCHER='^(functions[.])?request_user_input$'
+CODEX_ASYNC_QUESTION_MATCHER='^(functions[.])?request_user_input_async$'
 
 # Gemini CLI paths
 GEMINI_HOME="${GEMINI_HOME:-$HOME/.gemini}"
@@ -448,7 +450,11 @@ get_managed_claude_stop_failure_pattern() {
 }
 
 get_managed_codex_hook_pattern() {
-    printf '%s\n' '(code-notify.*notifier\.sh|\.claude[\\/]notifications[\\/]notify\.(?:ps1|sh)).*(stop|notification|UserPromptSubmit|PostToolUse|ResumeAfterInput)\s+codex(?:\s|$)'
+    # Question hooks share both tool events with the resume hooks. Include
+    # them for cleanup only, so they cannot satisfy a missing resume hook.
+    local actions='stop|notification|UserPromptSubmit|PostToolUse|ResumeAfterInput'
+    [[ "${1:-}" == "cleanup" ]] && actions+='|Question'
+    printf '%s\n' '(code-notify.*notifier\.sh|\.claude[\\/]notifications[\\/]notify\.(?:ps1|sh)).*('"$actions"')\s+codex(?:\s|$)'
 }
 
 has_claude_hooks_for_commands() {
@@ -2528,16 +2534,48 @@ PYTHON
     return 0
 }
 
+# A working completion/approval installation can still need either question
+# hook. Check the pair for CLI repair without disabling the surviving hook.
+has_codex_question_hooks() {
+    [[ -f "$CODEX_HOOKS_FILE" ]] || return 1
+    local cmd
+    cmd="$(get_notify_script) Question codex"
+    if has_jq; then
+        jq -e --arg cmd "$cmd" --arg pre "$CODEX_QUESTION_MATCHER" --arg post "$CODEX_ASYNC_QUESTION_MATCHER" '
+            def installed($event; $matcher):
+                any(.hooks[$event][]?; .matcher == $matcher and
+                    any(.hooks[]?; .type == "command" and .command == $cmd));
+            installed("PreToolUse"; $pre) and installed("PostToolUse"; $post)
+        ' "$CODEX_HOOKS_FILE" &>/dev/null
+    elif has_python3; then
+        python3 - "$CODEX_HOOKS_FILE" "$cmd" "$CODEX_QUESTION_MATCHER" "$CODEX_ASYNC_QUESTION_MATCHER" <<'PY' 2>/dev/null
+import json, sys
+path, cmd, pre, post = sys.argv[1:]
+with open(path, encoding="utf-8") as f:
+    hooks = json.load(f)["hooks"]
+for event, matcher in (("PreToolUse", pre), ("PostToolUse", post)):
+    if not any(h.get("type") == "command" and h.get("command") == cmd
+               for entry in hooks.get(event, []) if entry.get("matcher") == matcher
+               for h in entry.get("hooks", [])):
+        sys.exit(1)
+PY
+    else
+        codex_question_hook_installed
+    fi
+}
+
 update_codex_hooks_file() {
     local mode="$1"
     local file="$2"
     local stop_cmd permission_cmd prompt_cmd post_tool_cmd resume_cmd pattern permission_enabled
+    local question_cmd
+    question_cmd="$(get_notify_script) Question codex"
     stop_cmd="$(get_global_codex_stop_command)"
     permission_cmd="$(get_global_codex_permission_command)"
     prompt_cmd="$(get_global_codex_prompt_command)"
     post_tool_cmd="$(get_global_codex_post_tool_command)"
     resume_cmd="$(get_global_codex_resume_after_input_command)"
-    pattern="$(get_managed_codex_hook_pattern)"
+    pattern="$(get_managed_codex_hook_pattern cleanup)"
     permission_enabled="$(is_notify_type_enabled "permission_prompt" && echo true || echo false)"
 
     if has_jq; then
@@ -2560,6 +2598,7 @@ update_codex_hooks_file() {
                                         (.command // "") == $prompt or
                                         (.command // "") == $post_tool or
                                         (.command // "") == $resume or
+                                        (.command // "") == $question or
                                         ((.command // "") | test($pattern))
                                     )
                                 ) | not
@@ -2617,6 +2656,14 @@ update_codex_hooks_file() {
                         "statusMessage": "Restoring running indicator"
                     }]
                 }]) |
+                .hooks.PreToolUse += [{
+                    "matcher": $question_matcher,
+                    "hooks": [{"type": "command", "command": $question, "timeout": 5}]
+                }] |
+                .hooks.PostToolUse += [{
+                    "matcher": $async_matcher,
+                    "hooks": [{"type": "command", "command": $question, "timeout": 5}]
+                }] |
                 if $permission_enabled then
                     .hooks.PermissionRequest = ((.hooks.PermissionRequest // []) + [{
                         "matcher": "*",
@@ -2640,6 +2687,9 @@ update_codex_hooks_file() {
           --arg prompt "$prompt_cmd" \
           --arg post_tool "$post_tool_cmd" \
           --arg resume "$resume_cmd" \
+          --arg question "$question_cmd" \
+          --arg question_matcher "$CODEX_QUESTION_MATCHER" \
+          --arg async_matcher "$CODEX_ASYNC_QUESTION_MATCHER" \
           --arg pattern "$pattern" \
           --argjson permission_enabled "$permission_enabled"
         return $?
@@ -2648,13 +2698,15 @@ update_codex_hooks_file() {
     if has_python3; then
         local tmp_json
         tmp_json=$(mktemp "$(dirname "$file")/.tmp.XXXXXX") || return 1
-        python3 - "$file" "$mode" "$stop_cmd" "$permission_cmd" "$prompt_cmd" "$post_tool_cmd" "$resume_cmd" "$pattern" "$permission_enabled" "$tmp_json" << 'PYTHON' || {
+        python3 - "$file" "$mode" "$stop_cmd" "$permission_cmd" "$prompt_cmd" "$post_tool_cmd" "$resume_cmd" "$pattern" "$permission_enabled" "$tmp_json" \
+            "$question_cmd" "$CODEX_QUESTION_MATCHER" "$CODEX_ASYNC_QUESTION_MATCHER" << 'PYTHON' || {
 import json
 import os
 import re
 import sys
 
 file_path, mode, stop_cmd, permission_cmd, prompt_cmd, post_tool_cmd, resume_cmd, pattern, permission_enabled, tmp_path = sys.argv[1:11]
+question_cmd, question_matcher, async_matcher = sys.argv[11:]
 
 try:
     with open(file_path, "r", encoding="utf-8") as fh:
@@ -2701,6 +2753,7 @@ def strip_managed(entries):
                         or command == prompt_cmd
                         or command == post_tool_cmd
                         or command == resume_cmd
+                        or command == question_cmd
                         or regex.search(command)
                     )
                 ):
@@ -2763,6 +2816,11 @@ if mode == "enable":
             "statusMessage": "Restoring running indicator",
         }],
     }]
+    for event, matcher in [("PreToolUse", question_matcher), ("PostToolUse", async_matcher)]:
+        hooks[event].append({
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": question_cmd, "timeout": 5}],
+        })
     if permission_enabled == "true":
         hooks["PermissionRequest"] = list(hooks.get("PermissionRequest", [])) + [{
             "matcher": "*",

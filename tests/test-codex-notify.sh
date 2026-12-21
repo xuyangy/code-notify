@@ -157,3 +157,175 @@ grep -q "Input Required - demo" "$notification_log" || fail "Codex permission-li
 [[ $(wc -l < "$HOME/.claude/logs/notifications.log") -eq 5 ]] || fail "desktop-origin Codex log entries were not suppressed correctly"
 
 pass "Codex notifies for CLI sessions and repeated approval events while suppressing desktop-origin duplicates"
+
+# Exercise the same dedicated handlers that Codex invokes, with both JSON
+# backends. The wildcard resume hooks must never parse a tool response.
+export CODEX_HOME="$HOME/.codex" CODE_NOTIFY_TAIL_SYNC=1
+export CLAUDE_HOME="$HOME/.claude" CLAUDE_SETTINGS_HOME="$HOME/.claude"
+unset TMUX TMUX_PANE CLAUDE_HOOK_TYPE
+
+rollout="$test_dir/session with spaces.jsonl"
+permission_event() {
+    printf '{"hook_event_name":"PermissionRequest","session_id":"demo","turn_id":"%s","transcript_path":"%s","tool_name":"%s","tool_input":{"command":"pwd"}}' \
+        "$1" "$rollout" "$2" | PATH="$fake_bin:$PATH" bash "$NOTIFIER" notification codex
+}
+check_auto_review_filter() (
+    unset CODE_NOTIFY_CODEX_SUPPRESS_AUTO_REVIEW
+    export PATH="$fake_bin:$PATH"
+    printf '#!/bin/sh\nexit 0\n' > "$fake_bin/codex"
+    chmod +x "$fake_bin/codex"
+    local cli="$SCRIPT_DIR/../bin/code-notify"
+    local auto='{"type":"turn_context","payload":{"turn_id":"current","approvals_reviewer":"auto_review","approval_policy":"on-request"}}'
+    local granular='{"granular":{"sandbox_approval":true,"rules":true,"skill_approval":false,"request_permissions":true,"mcp_elicitations":true}}'
+    local policy before
+    expect_permission() {
+        before=$(wc -l < "$notification_log")
+        permission_event "$2" "$3"
+        [[ $(wc -l < "$notification_log") -eq $((before + $1)) ]] || fail "expected $1 alert(s) for $2 $3 with $(/bin/cat "$rollout")"
+    }
+    printf '%s\n' "$auto" > "$rollout"
+    expect_permission 1 current Bash
+    bash "$cli" alerts | grep -q 'Auto-review filter: off' || fail "default filter state"
+    export CODE_NOTIFY_CODEX_SUPPRESS_AUTO_REVIEW=true
+    bash "$cli" alerts | grep -q 'Auto-review filter: on' || fail "opt-in filter state"
+    bash "$cli" status | grep -q 'Auto-review filter: on' || fail "status filter state"
+    expect_permission 0 current Bash
+    expect_permission 0 current apply_patch
+    expect_permission 1 current mcp__app__access
+    expect_permission 1 other Bash
+    printf '%s\n' '{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"approvals_reviewer":"auto_review","approval_policy":"untrusted"}}}' >> "$rollout"
+    expect_permission 1 current Bash
+    printf '%s\n' "$auto" '{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"approvals_reviewer":"user","approval_policy":"on-request"}}}' > "$rollout"
+    expect_permission 1 current Bash
+    printf '%s\n' "${auto/auto_review/user}" > "$rollout"
+    expect_permission 1 current Bash
+    printf '%s\n' '{"type":"turn_context","payload":{"turn_id":"current","approvals_reviewer":"auto_review"}}' > "$rollout"
+    expect_permission 1 current Bash
+    for policy in '"untrusted"' '"never"' '"unknown"' '"granular"' '{"granular":{}}' 'null'; do
+        printf '%s\n' "${auto/\"on-request\"/$policy}" > "$rollout"
+        expect_permission 1 current Bash
+    done
+    printf '%s\n' "${auto/\"on-request\"/$granular}" > "$rollout"
+    expect_permission 0 current Bash
+    printf '%s\n' 'broken' > "$rollout"
+    expect_permission 1 current Bash
+    pass "Auto-review filtering requires opt-in, a matching turn and an eligible policy"
+)
+check_auto_review_filter
+
+blocking='{"hook_event_name":"PreToolUse","tool_name":"request_user_input","cwd":"/tmp/demo","tool_input":{"questions":[{"header":"Color","id":"color","question":"Which color?"}]}}'
+background='{"hook_event_name":"PostToolUse","tool_name":"request_user_input_async","cwd":"/tmp/demo","tool_input":{"questions":[{"title":"Which café?"}]},"tool_response":"{\"accepted\":true}"}'
+
+codex_question() {
+    printf '%s' "$1" | PATH="$fake_bin:$PATH" bash "$NOTIFIER" Question codex
+}
+
+check_question_hooks() (
+    source "$SCRIPT_DIR/../lib/code-notify/core/config.sh"
+    if [[ "$1" == python ]]; then
+        has_jq() { return 1; }
+        command() {
+            if [[ "$1" == "-v" && "${2:-}" == jq ]]; then return 1; fi
+            builtin command "$@"
+        }
+        export -f command
+    fi
+    printf '%s\n' '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"/custom/notify.sh Question codex"}]}]}}' > "$CODEX_HOOKS_FILE"
+    set_notify_types 'permission_prompt'
+    enable_codex_hooks
+    enable_codex_hooks
+    is_codex_enabled || fail "question hooks broke Codex status"
+    python3 - "$CODEX_HOOKS_FILE" <<'PY'
+import json, re, sys
+with open(sys.argv[1]) as f:
+    hooks = json.load(f)["hooks"]
+for event, name in (("PreToolUse", "request_user_input"), ("PostToolUse", "request_user_input_async")):
+    matchers = [entry["matcher"] for entry in hooks[event] for h in entry["hooks"]
+                if h["command"].endswith(" Question codex") and not h["command"].startswith("/custom/")]
+    assert len(matchers) == 1, matchers
+    pattern = re.compile(matchers[0])
+    assert pattern.search(name) and pattern.search("functions." + name)
+    for other in ("Bash", "mcp__tool__" + name, name + "_extra", "request_user_input", "request_user_input_async"):
+        if other != name:
+            assert not pattern.search(other), (event, other)
+assert any(h["command"].endswith(" notification codex")
+           for e in hooks["PermissionRequest"] for h in e["hooks"])
+PY
+    before=$(/bin/cat "$CODEX_HOOKS_FILE")
+    count=$(wc -l < "$notification_log")
+    codex_question "$blocking"
+    codex_question "$background"
+    [[ $(wc -l < "$notification_log") -eq $count ]] || fail "disabled question alerted"
+    bash "$SCRIPT_DIR/../bin/code-notify" alerts add ask_user >/dev/null
+    codex_question "$blocking"
+    tail -n 1 "$notification_log" | grep -q 'Which color?' || fail "blocking question missing"
+    codex_question "$background"
+    tail -n 1 "$notification_log" | grep -q 'Which café?' || fail "async question missing"
+    if [[ "$(uname -s)" == Darwin ]]; then
+        tail -n 1 "$notification_log" | grep -q -- '-group code-notify-codex-demo-question-' ||
+            fail "completion can replace an unanswered async question"
+    fi
+    codex_question '{"hook_event_name":"PostToolUse","tool_name":"functions.request_user_input_async","tool_input":{"questions":[{"title":"Object response?"}]},"tool_response":{"accepted":true}}'
+    tail -n 1 "$notification_log" | grep -q 'Object response?' || fail "object response missing"
+    count=$((count + 3))
+    codex_question "${blocking/PreToolUse/PostToolUse}"
+    codex_question "${background/PostToolUse/PreToolUse}"
+    codex_question "${background/true/false}"
+    codex_question "${background/true/1}"
+    codex_question "${background/true/broken}"
+    codex_question "${background/request_user_input_async/Bash}"
+    codex_question "${background/title/invalid}"
+    codex_question 'invalid'
+    printf '%s' "$background" | bash "$NOTIFIER" PostToolUse codex
+    : > "$HOME/.claude/notifications/disabled"
+    codex_question "$background"
+    rm "$HOME/.claude/notifications/disabled"
+    printf '%s' "$(( $(date +%s) + 60 ))" > "$HOME/.claude/notifications/snooze-until"
+    codex_question "$blocking"
+    : > "$HOME/.claude/notifications/snooze-until"
+    bash "$SCRIPT_DIR/../bin/code-notify" alerts remove ask_user >/dev/null
+    codex_question "$background"
+    [[ "$(/bin/cat "$CODEX_HOOKS_FILE")" == "$before" ]] || fail "live toggles rewrote hooks"
+    [[ $(wc -l < "$notification_log") -eq $count ]] || fail "unexpected question notification"
+    set_notify_types 'permission_prompt|ask_user'
+    disable_codex_hooks
+    grep -q '/custom/notify.sh Question codex' "$CODEX_HOOKS_FILE" || fail "lost unrelated hook"
+    [[ $(grep -c ' Question codex' "$CODEX_HOOKS_FILE") -eq 1 ]] || fail "managed question hooks left behind"
+    codex_question "$blocking"
+    [[ $(wc -l < "$notification_log") -eq $count ]] || fail "stale question bypassed cn off codex"
+    pass "Codex question matching, live toggles, acceptance, and cleanup ($1)"
+)
+
+if command -v jq >/dev/null 2>&1; then check_question_hooks jq; fi
+check_question_hooks python
+
+if command -v tmux >/dev/null 2>&1; then
+    (
+        source "$SCRIPT_DIR/../lib/code-notify/core/config.sh"
+        enable_codex_hooks
+        socket="$test_dir/tmux"
+        tmux -f /dev/null -S "$socket" new-session -d -s questions 'sleep 60'
+        trap 'tmux -S "$socket" kill-server 2>/dev/null || true' EXIT
+        TMUX="$(tmux -S "$socket" display-message -p '#{socket_path},#{pid},0')"
+        TMUX_PANE=$(tmux -S "$socket" display-message -p '#{pane_id}')
+        export TMUX TMUX_PANE CODE_NOTIFY_TMUX_AGENT_EXIT_POLL_SECONDS=0
+        export CODE_NOTIFY_TMUX_BADGE_VISIBLE=true
+        running_state() {
+            tmux display-message -p -t "$TMUX_PANE" '#{@code_notify_running}|#{@code_notify_resume_pending}'
+        }
+        bash "$NOTIFIER" UserPromptSubmit codex
+        running=$(running_state)
+        [[ "$running" =~ ^[0-9]+\|$ ]] || fail "missing initial running indicator: $running"
+        export CODE_NOTIFY_CODEX_SUPPRESS_AUTO_REVIEW=true
+        printf '%s\n' '{"type":"turn_context","payload":{"turn_id":"current","approvals_reviewer":"auto_review","approval_policy":"on-request"}}' > "$rollout"
+        permission_event current Bash
+        [[ $(running_state) == "$running" ]] || fail "automatic review paused the running indicator"
+        codex_question "$background"
+        [[ $(running_state) == "$running" ]] || fail "async question interrupted the running indicator"
+        codex_question "$blocking"
+        [[ $(running_state) =~ ^\|[0-9]+$ ]] || fail "blocking question did not pause: $(running_state)"
+        bash "$NOTIFIER" PostToolUse codex
+        [[ $(running_state) =~ ^[0-9]+\|$ ]] || fail "answer did not resume: $(running_state)"
+        pass "Codex keeps running for async questions and pauses until a blocking answer"
+    )
+fi

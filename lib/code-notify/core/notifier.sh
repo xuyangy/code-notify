@@ -275,6 +275,119 @@ get_codex_project_name() {
     fi
 }
 
+# PermissionRequest precedes routing. A matching policy and reviewer only
+# indicate eligibility, since Codex can still hand the request to the user.
+codex_auto_review_eligible() {
+    codex_auto_review_filter_enabled || return 1
+    [[ "$HOOK_DATA" == *'"PermissionRequest"'* && "$HOOK_DATA" == *'"transcript_path"'* ]] || return 1
+    has_python3 || return 1
+    printf '%s' "$HOOK_DATA" | python3 -I -S -c '
+import json, os, stat, sys
+
+hook = json.load(sys.stdin)
+turn = hook.get("turn_id")
+if (hook.get("hook_event_name") != "PermissionRequest"
+        or hook.get("tool_name") not in ("Bash", "apply_patch")
+        or not isinstance(turn, str) or not turn):
+    sys.exit(1)
+
+path = hook.get("transcript_path")
+if not isinstance(path, str) or not os.path.isabs(path):
+    sys.exit(1)
+with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as f:
+    info = os.fstat(f.fileno())
+    if not stat.S_ISREG(info.st_mode):
+        sys.exit(1)
+    # Bound work even in long sessions with large tool outputs.
+    start = max(0, info.st_size - 1024 * 1024)
+    f.seek(start)
+    rows = f.read(info.st_size - start).splitlines()
+    if start:
+        rows = rows[1:]
+
+def eligible(settings):
+    if settings.get("approvals_reviewer") not in ("auto_review", "guardian_subagent"):
+        return False
+    policy = settings.get("approval_policy")
+    if policy == "on-request":
+        return True
+    if not isinstance(policy, dict) or set(policy) != {"granular"}:
+        return False
+    fields = policy["granular"]
+    required = {"sandbox_approval", "rules", "mcp_elicitations"}
+    return (isinstance(fields, dict) and required.issubset(fields)
+            and all(isinstance(value, bool) for value in fields.values()))
+
+for row in reversed(rows):
+    if b"turn_context" not in row and b"thread_settings_applied" not in row:
+        continue
+    record = json.loads(row)
+    payload = record["payload"]
+    if record["type"] == "event_msg" and payload.get("type") == "thread_settings_applied":
+        if not eligible(payload["thread_settings"]):
+            sys.exit(1)
+    if record["type"] == "turn_context":
+        sys.exit(0 if payload.get("turn_id") == turn and eligible(payload) else 1)
+sys.exit(1)
+' 2>/dev/null
+}
+
+# Only the two question-specific matchers reach this parser. A blocking
+# question needs attention before the call returns. An asynchronous call
+# can be rejected, so wait for Codex to confirm it displayed the question.
+# Codex rejects request_user_input from spawned agents after PreToolUse.
+get_codex_question() {
+    if has_jq; then
+        jq -er '
+            (.tool_name | strings | sub("^functions[.]"; "")) as $name
+            | (.tool_input.questions | arrays | select(length > 0)) as $questions
+            | if .hook_event_name == "PreToolUse" and $name == "request_user_input" then
+                select((.agent_id // "") == "")
+                | select(all($questions[]; .question | type == "string" and length > 0))
+                | "blocking:" + $questions[0].question
+              elif .hook_event_name == "PostToolUse" and $name == "request_user_input_async" then
+                (.tool_response | if type == "string" then fromjson else . end)
+                | select(.accepted == true)
+                | select(all($questions[]; .title | type == "string" and length > 0))
+                | "async:" + $questions[0].title
+              else empty end
+        ' 2>/dev/null
+    elif has_python3; then
+        python3 -c '
+import json, sys
+try:
+    hook = json.load(sys.stdin)
+    name = hook["tool_name"]
+    if name.startswith("functions."):
+        name = name[len("functions."):]
+    event = hook["hook_event_name"]
+    questions = hook["tool_input"]["questions"]
+    if not isinstance(questions, list) or not questions:
+        sys.exit(1)
+    if event == "PreToolUse" and name == "request_user_input":
+        if hook.get("agent_id"):
+            sys.exit(1)
+        kind, field = "blocking", "question"
+    elif event == "PostToolUse" and name == "request_user_input_async":
+        result = hook["tool_response"]
+        if isinstance(result, str):
+            result = json.loads(result)
+        if result["accepted"] is not True:
+            sys.exit(1)
+        kind, field = "async", "title"
+    else:
+        sys.exit(1)
+    if not all(isinstance(q[field], str) and q[field] for q in questions):
+        sys.exit(1)
+    print(kind + ":" + questions[0][field])
+except (AttributeError, KeyError, TypeError, ValueError):
+    sys.exit(1)
+' 2>/dev/null
+    else
+        return 1
+    fi
+}
+
 # --- Antigravity CLI (agy) payload helpers ---
 # agy hooks deliver a JSON payload on stdin and pass no argv; the calling
 # wrapper encodes the lifecycle event as the first arg ("agy:<Event>").
@@ -980,6 +1093,10 @@ if [[ "$RAW_ARG1" == "codex" ]]; then
     HOOK_DATA="$RAW_ARG2"
     HOOK_TYPE=$(get_codex_hook_type)
     PROJECT_NAME="${RAW_ARG3:-$(get_codex_project_name)}"
+elif [[ "$RAW_ARG1" == "Question" && "$RAW_ARG2" == "codex" ]]; then
+    TOOL_NAME="codex"
+    HOOK_TYPE="Question"
+    HOOK_DATA=$(/bin/cat) || exit 0
 elif [[ "$RAW_ARG1" == agy:* ]]; then
     # Antigravity CLI: "agy:<Event>" + payload on stdin.
     TOOL_NAME="antigravity"
@@ -1934,6 +2051,25 @@ should_suppress_notification() {
     return 1
 }
 
+# Suppress before pausing the running indicator or setting a waiting badge.
+if [[ "$TOOL_NAME" == "codex" && "$HOOK_TYPE" == "notification" ]] && codex_auto_review_eligible; then
+    exit 0
+fi
+
+# Use the shared question delivery path, including sound and persistence.
+# A running Codex session can retain its hooks after cn off codex.
+CODEX_QUESTION_KIND=""
+CODEX_QUESTION_TEXT=""
+if [[ "$TOOL_NAME" == "codex" && "$HOOK_TYPE" == "Question" ]]; then
+    notify_alert_type_enabled "ask_user" || exit 0
+    codex_question_hook_installed || exit 0
+    question=$(printf '%s' "$HOOK_DATA" | get_codex_question) || exit 0
+    CODEX_QUESTION_KIND="${question%%:*}"
+    CODEX_QUESTION_TEXT="${question#*:}"
+    PROJECT_NAME="${RAW_ARG3:-$(get_codex_project_name)}"
+    HOOK_TYPE="PreToolUse"
+fi
+
 # Classify the notification subtype once; both the suppression check and the
 # rate-limit update below use it (classification spawns jq/python3, which is
 # the dominant pre-banner cost).
@@ -2135,10 +2271,11 @@ case "$HOOK_TYPE" in
         TMUX_BADGE_RUNNING_GUARD=1
         ;;
     "PreToolUse")
-        # The managed Claude AskUserQuestion hook uses this event. Once its
-        # answer is supplied, PostToolUse (or the following PreToolUse) resumes
-        # the same turn without a UserPromptSubmit event.
-        tmux_running_pause_for_input 2>/dev/null || true
+        # PostToolUse resumes a blocking question after the answer. Codex
+        # keeps working while an asynchronous question is open.
+        if [[ "$CODEX_QUESTION_KIND" != "async" ]]; then
+            tmux_running_pause_for_input 2>/dev/null || true
+        fi
         TMUX_BADGE_RUNNING_GUARD=1
         ;;
     "StopFailure")
@@ -2633,11 +2770,11 @@ case "$HOOK_TYPE" in
         SOUND="Hero"
         ;;
     "PreToolUse")
-        # AskUserQuestion: extract question text and show notification
-        ASK_QUESTION_TEXT=""
-        if has_jq; then
+        # Codex supplies the text when validating the question event.
+        ASK_QUESTION_TEXT="$CODEX_QUESTION_TEXT"
+        if [[ -z "$ASK_QUESTION_TEXT" ]] && has_jq; then
             ASK_QUESTION_TEXT=$(printf '%s' "$HOOK_DATA" | jq -r '.tool_input.questions[0].question // ""' 2>/dev/null)
-        elif has_python3; then
+        elif [[ -z "$ASK_QUESTION_TEXT" ]] && has_python3; then
             ASK_QUESTION_TEXT=$(printf '%s' "$HOOK_DATA" | python3 -c '
 import json, sys
 try:
@@ -2771,6 +2908,13 @@ get_terminal_bundle_id() {
     click_through_resolve_activation_bundle_id
 }
 
+# An asynchronous question can still be open when the same project sends
+# its next question or completion. Give each one its own notification group.
+MACOS_NOTIFICATION_GROUP="code-notify-$TOOL_NAME-$PROJECT_NAME"
+if [[ "$CODEX_QUESTION_KIND" == "async" ]]; then
+    MACOS_NOTIFICATION_GROUP+="-question-$$"
+fi
+
 # Persistent alert via alerter (https://github.com/vjeantet/alerter).
 # alerter blocks until the user interacts, so it runs detached and the
 # click handler jumps back to the originating tmux pane.
@@ -2781,7 +2925,7 @@ send_macos_alerter_notification() {
         --title "$TITLE"
         --subtitle "$SUBTITLE"
         --message "$MESSAGE"
-        --group "code-notify-$TOOL_NAME-$PROJECT_NAME"
+        --group "$MACOS_NOTIFICATION_GROUP"
     )
     # Timeout 0 keeps the alert up until the user closes it (alerter waits
     # forever when no --timeout is given).
@@ -2845,7 +2989,7 @@ send_macos_notification() {
             -title "$TITLE"
             -subtitle "$SUBTITLE"
             -message "$MESSAGE"
-            -group "code-notify-$TOOL_NAME-$PROJECT_NAME"
+            -group "$MACOS_NOTIFICATION_GROUP"
             -activate "$bundle_id"
         )
         # Show the originating tool's icon when terminal-notifier bundles one

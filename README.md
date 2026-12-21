@@ -392,6 +392,17 @@ Code-Notify uses the hook systems built into AI coding tools:
 
 For Codex, Code-Notify configures `~/.codex/hooks.json` with Codex lifecycle hooks and disables Codex TUI notifications in `~/.codex/config.toml` to avoid duplicate toasts. The `Stop` hook sends task-complete notifications. When `permission_prompt` is enabled, Code-Notify also adds a `PermissionRequest` hook for approval/edit requests.
 
+With `permission_prompt` enabled, Code-Notify alerts immediately by default, even when Codex Auto-review later approves the action. **Filtering can hide a real approval request.** Codex can hand a request back to you after the hook fires. The tmux indicator can then keep showing work in progress. Outside tmux there is no fallback alert.
+
+To opt in on macOS or Linux, start Codex with `CODE_NOTIFY_CODEX_SUPPRESS_AUTO_REVIEW=true codex`. The filter only considers shell and patch requests. It checks the last 1 MiB of the session transcript for a matching turn with Auto-review and an `on-request` or granular approval policy. If Python 3 is unavailable or the check is inconclusive, the alert still fires. MCP and app requests still alert. `cn alerts` and `cn status` show the setting in their own environment. Export the variable before launching Codex to use the same setting across commands.
+
+On macOS and Linux, run `cn alerts add ask_user` to receive Codex questions. Run `cn on codex` once to install the question hooks, then review them in Codex with `/hooks` if prompted. After setup, adding or removing `ask_user` takes effect on the next question, including in a running session.
+
+- For a blocking question (`request_user_input`), Code-Notify alerts before Codex waits and pauses the tmux running indicator until the answer arrives.
+- For a background question (`request_user_input_async`), Code-Notify alerts only when Codex accepts the question and keeps the running indicator active.
+
+The available question tools depend on the Codex model and mode. Both alerts use the first question as the notification text. Approval alerts remain separate.
+
 For Antigravity CLI, Code-Notify builds a small plugin and registers it with `agy plugin install`. Antigravity hooks receive their payload on stdin and pass no arguments, so each event runs a tiny wrapper that pipes the payload into the notifier. The mapping reflects what `agy` actually executes today (tested against `agy` 1.1.3; requires 1.1.3+ — older builds reject the flat lifecycle-hook entries in `hooks.json`):
 
 - **Input needed** — a `PreToolUse` hook fires before every tool call; the notifier banners only calls that pause for approval — `run_command` and MCP tool calls (`call_mcp_tool`, or eagerly loaded `mcp_<server>_<tool>` tools) that Antigravity's own permission lists (`command(...)`/`mcp(<server>/<tool>)` rules) won't auto-run — and only while the `permission_prompt` alert type is enabled. An MCP tool no rule covers defaults to a prompt, like an unlisted command. A call covered by an explicit `ask` rule banners immediately. A call no rule covers is only a guess at a prompt — Antigravity's auto mode usually runs it without asking — so inside tmux it is confirmed on the pane first: the running indicator stays up and the alert fires once the approval dialog is actually on screen (checked every `CODE_NOTIFY_TMUX_DIALOG_FAST_POLL_INTERVAL` seconds, default 0.5, for `CODE_NOTIFY_TMUX_DIALOG_FAST_POLL_SECONDS`, default 3; a dialog that appears later is caught by the tmux approval-dialog watch). Outside tmux, with that watch disabled, or with `CODE_NOTIFY_TMUX_DIALOG_FAST_POLL_SECONDS=0`, such a call banners immediately.
@@ -615,10 +626,11 @@ By default, Claude/Gemini input alerts use `idle_prompt`, while Codex always use
 ```bash
 cn alerts                          # Show current config
 cn alerts add permission_prompt    # Also notify on tool permission requests
-cn alerts add ask_user             # Notify immediately when Claude asks a question
+cn alerts add ask_user             # Notify when Claude or Codex asks a question
 cn alerts add SubagentStop         # Also notify when Claude subagents finish
 cn alerts remove permission_prompt # Remove permission notifications
 cn alerts reset                    # Back to default (idle_prompt only)
+cn alerts persist add stop         # Keep completion notifications visible
 ```
 
 | Type                 | Description                                    |
@@ -627,14 +639,14 @@ cn alerts reset                    # Back to default (idle_prompt only)
 | `permission_prompt`  | AI needs tool permission (Y/n)                 |
 | `auth_success`       | Authentication success                         |
 | `elicitation_dialog` | MCP tool input needed                          |
-| `ask_user`           | Claude asks a question via AskUserQuestion     |
+| `ask_user`           | Claude or Codex asks a question               |
 | `SubagentStart`      | Claude subagent started                        |
 | `SubagentStop`       | Claude subagent completed                      |
 | `TeammateIdle`       | Claude teammate is waiting for input           |
 | `TaskCreated`        | Claude agent-team task was created             |
 | `TaskCompleted`      | Claude agent-team task completed               |
 
-Alert-type matching applies to Claude Code `Notification` and `PermissionRequest` hooks, Codex `PermissionRequest` hooks, Gemini CLI notification hooks, the Antigravity CLI `PreToolUse` hook, and opencode's permission/question events. For Antigravity, the `PreToolUse` hook is always installed (it doubles as a "still working" signal); `permission_prompt` gates the approval banner at runtime, so changes take effect without reinstalling. `ask_user` is a Claude-only `PreToolUse` hook for `AskUserQuestion`; it is applied immediately when Claude notifications are already enabled. Claude Code agent/team events are separate hook events and are opt-in via `cn alerts add SubagentStop`, `cn alerts add TeammateIdle`, or `cn alerts add TaskCompleted`. After changing alert types, run `cn on` or `cn on codex` again to rewrite the managed hooks (Antigravity needs no rewrite).
+Alert-type matching applies to Claude Code `Notification` and `PermissionRequest` hooks, Codex approval and question hooks, Gemini CLI notification hooks, the Antigravity CLI `PreToolUse` hook, and opencode's permission/question events. For Antigravity, the `PreToolUse` hook is always installed (it doubles as a "still working" signal); `permission_prompt` gates the approval banner at runtime, so changes take effect without reinstalling. For Claude, `ask_user` registers a `PreToolUse` hook for `AskUserQuestion` immediately when Claude notifications are enabled. Claude Code agent/team events are separate hook events and are opt-in via `cn alerts add SubagentStop`, `cn alerts add TeammateIdle`, or `cn alerts add TaskCompleted`. Run `cn on codex` after changing `permission_prompt`. Changes to installed Codex question hooks and Antigravity alert settings take effect immediately.
 
 Agent-team and subagent workflows can be noisy if `permission_prompt` is enabled. If you only want idle pings for Claude/Gemini and completion alerts for Codex, run `cn alerts remove permission_prompt && cn on`. Codex exposes no native `idle_prompt` hook, and neither do Antigravity or opencode; inside tmux, the `idle_prompt` alert type instead gates the tmux-derived post-completion idle reminder for all three (see the feature list above). `permission_prompt` controls Codex approval/edit alerts through `PermissionRequest`.
 
@@ -653,7 +665,7 @@ When notifications are triggered, Code-Notify prepends an emoji icon to the term
 | `notification` | `elicitation_dialog` | `💬` | MCP tool input needed |
 | `notification` | `auth_success` | `💬` | Authentication success |
 | `notification` | other / fallback | `💬` | Generic input request / auth |
-| `PreToolUse` | AskUserQuestion (`ask_user`) | `🙋` | Claude asks a question |
+| `PreToolUse` | `ask_user` | `🙋` | Claude or Codex asks a blocking question |
 | `SubagentStart` | - | `🍃` | Subagent started |
 | `SubagentStop` | - | `🍂` | Subagent completed |
 | `TeammateIdle` | - | `💤` | Teammate is waiting for input |

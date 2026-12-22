@@ -2023,7 +2023,7 @@ tmux_agent_exit_schedule_sweep() {
 tmux_agent_exit_sweep() {
     { [[ -n "${TMUX:-}" ]] && command -v tmux &> /dev/null; } || return 0
     local now window_id pid since gen settle_pane idle_watch resume orig live=0
-    local fp_now fp_prev settle_since settle_ctx settle_badge_only settle_needed mode transition_lock transition_token
+    local fp_now fp_prev settle_content settle_since settle_ctx settle_badge_only settle_needed mode transition_lock transition_token
     local current_pid current_since current_settle_since current_badge_only current_delegated current_gen
     local ipane isince ifp1 ifp2 istate iagent iproject iwin
     local dialog_ctx dialog_since dialog_grace dialog_active dialog_run dialog_gen
@@ -2410,7 +2410,7 @@ tmux_agent_exit_sweep() {
                     # branch write them, and the marker epoch re-read under the
                     # lock below is what guards the turn-transition race. A
                     # value that went stale mid-sweep costs one re-baseline.
-                    fp_now=$(printf '%s\n' "$interrupt_content" | cksum 2>/dev/null)
+                    fp_now=$(tmux_pane_activity_checksum "$interrupt_content")
                     if [[ "$fp_now" != "$interrupt_fp" ]] || [[ ! "$interrupt_since" =~ ^[0-9]+$ ]]; then
                         # First sighting, or the pane is still moving: re-baseline.
                         tmux set-option -w -t "$window_id" @code_notify_interrupt_fp "$fp_now" 2>/dev/null
@@ -2493,7 +2493,8 @@ tmux_agent_exit_sweep() {
             tmux set-option -w -t "$window_id" @code_notify_settle_since "$now" 2>/dev/null
             continue
         fi
-        fp_now=$(tmux_resume_poll_fingerprint "$settle_pane") || fp_now=""
+        settle_content=$(tmux capture-pane -p -t "$settle_pane" 2>/dev/null) || continue
+        fp_now=$(tmux_pane_activity_checksum "$settle_content")
         [[ -n "$fp_now" ]] || continue
         fp_prev=$(tmux show-options -wqv -t "$window_id" @code_notify_settle_fp 2>/dev/null)
         if [[ "$fp_now" != "$fp_prev" ]]; then
@@ -2516,6 +2517,22 @@ tmux_agent_exit_sweep() {
             settle_needed="$TMUX_PRESERVE_SETTLE_SECONDS"
         fi
         (( now - settle_since >= settle_needed )) || continue
+        # A still pane can be a live successor turn: Claude Code's working line
+        # has been seen to stop repainting mid-turn (see
+        # TMUX_INTERRUPT_QUIET_SECONDS), and an approval dialog holds still
+        # until it is answered. So a badge-only watch does not reconcile while
+        # its capture shows either one; the window restarts instead. Checked
+        # only once the window has matured, so ordinary ticks pay nothing.
+        #
+        # Badge-only watches alone: their completion alert already went out,
+        # so a row that merely looks busy costs a late badge. On the allowlist
+        # watch the same row would cost a Codex /review its completion alert.
+        if [[ -n "$settle_badge_only" ]] &&
+            { [[ "$(tmux_busy_flag "$settle_content")" == "1" ]] ||
+                [[ "$(tmux_resume_poll_dialog_flag "$settle_content")" == "1" ]]; }; then
+            tmux set-option -w -t "$window_id" @code_notify_settle_since "$now" 2>/dev/null
+            continue
+        fi
         # Settled: the agent is idle. Mirror tmux_running_stop for this
         # window — drop the marker, clear the running rename (an event badge
         # that replaced it is left alone), and stop tracking; the next hook
@@ -4454,17 +4471,57 @@ tmux_pane_in_copy_mode() {
     return 0
 }
 
-# Checksum of a pane's visible content, used to tell an answered dialog from
-# a merely re-rendered one. cksum is POSIX and lives in /usr/bin, so it
-# resolves even under run-shell's minimal PATH; its "sum size" output is
-# treated as an opaque token. Fails with no output when the pane cannot be
-# captured — piping capture-pane straight into cksum would hide that failure
+# Checksum of captured pane content for activity comparisons. cksum is POSIX
+# and lives in /usr/bin, so it resolves even under run-shell's minimal PATH;
+# its "sum size" output is treated as an opaque token.
+#
+# The countdown in the prompt-cache-control band is left out. That Claude Code
+# extension draws a row above the input box whose clock ticks every second
+# whether or not a turn is running:
+#   "● cache ███████░░░ 65% read 74.9k wrote 40.3k new 2 ⏱ 59:43 1h · warm: …"
+# Counted as activity, it would keep an idle pane from ever holding still and
+# make an unanswered dialog look like resumed work. Only the clock digits are
+# dropped, and only on a row that opens with one of the band's state icons and
+# the word cache; any other change on the row still counts. The last such row
+# per icon is the one used, since the band sits below the transcript. The
+# extension's side pane shows a bare "⏱ 59:43" row, which is not matched: a
+# stopwatch with nothing to identify it could belong to a working agent.
+#
+# Parameter expansion only, so a poll tick spawns nothing extra. The icons are
+# whole words in a list, not a bracket expression, so they match exactly under
+# a C locale. Callers must test dialog, busy and interrupt markers against the
+# raw capture, never against this reduced form.
+tmux_pane_activity_checksum() {
+    local content="$1" nl=$'\n' icon head row tail clock
+    if [[ "$content" == *" cache "*"⏱ "[0-9]* ]]; then
+        content="$nl$content"
+        for icon in "●" "▲" "○" "✖"; do
+            [[ "$content" == *"$nl$icon cache "* ]] || continue
+            head="${content%"$nl$icon cache "*}"
+            row="${content:${#head}+1}"
+            tail=""
+            if [[ "$row" == *"$nl"* ]]; then
+                tail="$nl${row#*"$nl"}"
+                row="${row%%"$nl"*}"
+            fi
+            [[ "$row" == *"% "*"⏱ "[0-9]* ]] || continue
+            clock="${row#*"⏱ "}"
+            content="$head$nl${row%%"⏱ "*}⏱ ${clock#"${clock%%[!0-9:]*}"}$tail"
+        done
+        content="${content#"$nl"}"
+    fi
+    printf '%s\n' "$content" | cksum 2>/dev/null
+}
+
+# Activity checksum of a pane's visible content, used to tell an answered
+# dialog from a merely re-rendered one. Fails with no output when the pane
+# cannot be captured — piping capture-pane straight into cksum would hide that failure
 # as the (valid-looking) checksum of empty input, and a vanished pane would
 # read as "content changed".
 tmux_resume_poll_fingerprint() {
     local pane_id="$1" content
     content=$(tmux capture-pane -p -t "$pane_id" 2>/dev/null) || return 1
-    printf '%s\n' "$content" | cksum 2>/dev/null
+    tmux_pane_activity_checksum "$content"
 }
 
 # Resume the running indicator on watched windows whose pane content changed
@@ -4619,7 +4676,7 @@ tmux_resume_poll_sweep() {
                         [[ -n "$pause_agent" ]] && pane_state+=",$pause_agent"
                     fi
                 fi
-                fp_now=$(printf '%s\n' "$content" | cksum 2>/dev/null)
+                fp_now=$(tmux_pane_activity_checksum "$content")
                 if [[ -n "$fp_now" ]]; then
                     tmux set-option -w -t "$window_id" @code_notify_pause_fp \
                         "$pane_state $fp_now 0 $marker_now" 2>/dev/null
@@ -4664,7 +4721,7 @@ tmux_resume_poll_sweep() {
             continue
         fi
         content="$TMUX_RESUME_POLL_CONTENT"
-        fp_now=$(printf '%s\n' "$content" | cksum 2>/dev/null)
+        fp_now=$(tmux_pane_activity_checksum "$content")
         if [[ -z "$fp_now" ]]; then
             waiting=1
             continue

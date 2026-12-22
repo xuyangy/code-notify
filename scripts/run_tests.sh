@@ -500,6 +500,14 @@ else
     test_fail "tmux queued-prompt indicator failed"
 fi
 
+# Test: a ticking prompt-cache countdown is not mistaken for agent activity
+test_start "tmux cache countdown"
+if run_test_script tests/test-tmux-cache-clock.sh; then
+    test_pass
+else
+    test_fail "tmux cache countdown failed"
+fi
+
 # Test: notifications badge the originating tmux window name with the event icon
 test_start "tmux window badge"
 if run_test_script tests/test-tmux-badge.sh; then

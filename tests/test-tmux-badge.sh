@@ -733,13 +733,14 @@ reclaim_retry_done="$test_dir/reclaim-retry-done"
 reclaim_release_first="$test_dir/reclaim-release-first"
 reclaim_second_acquired="$test_dir/reclaim-second-acquired"
 reclaim_worker_failed="$test_dir/reclaim-worker-failed"
-mkdir() {
+eval "$(declare -f lock_mkdir | sed '1s/lock_mkdir/real_lock_mkdir/')"
+lock_mkdir() {
     local last_arg="${!#}" status
     if [[ "$last_arg" == "$reclaim_gate" ]]; then
         if [[ "${LOCK_RECLAIM_RACE_ID:-}" == "1" ]]; then
             : > "$reclaim_ready_one"
             wait_for_path "$reclaim_ready_two" || return 1
-            if command mkdir "$@"; then
+            if real_lock_mkdir "$@"; then
                 : > "$reclaim_gate_won"
                 return 0
             fi
@@ -747,7 +748,7 @@ mkdir() {
         fi
         : > "$reclaim_ready_two"
         wait_for_path "$reclaim_gate_won" || return 1
-        command mkdir "$@"
+        real_lock_mkdir "$@"
         status=$?
         LOCK_RECLAIM_RACE_AFTER_GATE=1
         return "$status"
@@ -757,11 +758,11 @@ mkdir() {
         [[ "$last_arg" == "$stale_lock" ]]; then
         : > "$reclaim_second_retry"
         wait_for_path "$reclaim_allow_retry" || return 1
-        if command mkdir "$@"; then status=0; else status=$?; fi
+        if real_lock_mkdir "$@"; then status=0; else status=$?; fi
         : > "$reclaim_retry_done"
         return "$status"
     fi
-    command mkdir "$@"
+    real_lock_mkdir "$@"
 }
 reclaim_race_worker() {
     local id="$1" lock token
@@ -794,7 +795,8 @@ wait "$reclaim_one_pid"
 reclaim_one_pid=""
 wait "$reclaim_two_pid"
 reclaim_two_pid=""
-unset -f mkdir reclaim_race_worker
+unset -f reclaim_race_worker
+source "$ROOT_DIR/lib/code-notify/utils/lock.sh"
 [[ ! -e "$reclaim_worker_failed" ]] || fail "a stale-lock race worker timed out"
 [[ -e "$reclaim_second_acquired" ]] \
     || fail "second stale-lock waiter should acquire after the first releases"
@@ -1160,6 +1162,7 @@ pass "sweep keeps the focus hook while a badge is still pending"
 # the payload is pulled out of the recorded set-hook call and run with /bin/sh.
 lib_copy="$test_dir/lib-copy.sh"
 cp "$ROOT_DIR/lib/code-notify/utils/tmux.sh" "$lib_copy"
+cp "$ROOT_DIR/lib/code-notify/utils/lock.sh" "$test_dir/lock.sh"
 saved_lib_path="$TMUX_BADGE_LIB_PATH"
 TMUX_BADGE_LIB_PATH="$lib_copy"
 : > "$log_file"

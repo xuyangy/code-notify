@@ -431,6 +431,13 @@ else
     test_fail "voice cache project scoping failed"
 fi
 
+test_start "lock directories"
+if run_test_script tests/test-lock-mkdir.sh; then
+    test_pass
+else
+    test_fail "lock directories failed"
+fi
+
 test_start "speech queue"
 if run_test_script tests/test-speech-queue.sh; then
     test_pass

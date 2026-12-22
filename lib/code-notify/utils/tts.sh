@@ -8,6 +8,9 @@
 # 0600 perms, API key redacted in status. Synthesized audio is cached on disk
 # so repeated phrases ("Claude completed the task") avoid repeat API calls.
 
+# shellcheck source=lib/code-notify/utils/lock.sh
+source "${BASH_SOURCE[0]%/*}/lock.sh"
+
 TTS_CONFIG_DIR="${CODE_NOTIFY_CONFIG_DIR:-$HOME/.config/code-notify}"
 TTS_CONFIG_FILE="$TTS_CONFIG_DIR/tts.json"
 TTS_CACHE_DIR="${CODE_NOTIFY_CACHE_DIR:-$HOME/.cache/code-notify/tts}"
@@ -406,7 +409,7 @@ tts_elevenlabs_ensure_cached() {
             tts_fill_failure_fresh "$fail_marker" "$fail_backoff"; then
             return 1
         fi
-        if mkdir "$fill_lock" 2>/dev/null; then
+        if lock_mkdir "$fill_lock"; then
             printf '%s' "$(date +%s)" > "$fill_lock/stamp" 2>/dev/null || true
             # Re-check after winning the lock: the previous filler may have
             # completed between our cache check and the mkdir.
@@ -500,7 +503,7 @@ tts_fill_lock_reclaim() {
     local mutex="$fill_lock.reclaim"
     local mutex_ttl=30 mutex_stamp="" current_stamp=""
 
-    if ! mkdir "$mutex" 2>/dev/null; then
+    if ! lock_mkdir "$mutex"; then
         # Another waiter is reclaiming right now (its critical section lasts
         # microseconds). A mutex far older than that means the reclaimer was
         # killed inside; clear it so reclamation stays possible. A stampless
@@ -596,7 +599,7 @@ disable_speech_queue() {
 # Acquire the cross-process speech mutex, waiting in line up to
 # CODE_NOTIFY_SPEECH_MAX_WAIT_SECONDS (default 15). Returns 1 when the wait
 # times out — the caller should drop its phrase rather than speak it stale.
-# mkdir is atomic, and the pid file ("<pid> <acquired-epoch>") lets a later
+# lock_mkdir is atomic, and the pid file ("<pid> <acquired-epoch>") lets a later
 # speaker reclaim a lock left behind by a killed one, and — past
 # CODE_NOTIFY_SPEECH_LOCK_TTL_SECONDS (default 60, 0 disables) — one held by
 # a hung or pid-recycled owner: no legitimate utterance lasts that long, so
@@ -611,7 +614,7 @@ speech_lock_acquire() {
     local max_ticks=$((max_wait * 5))
 
     mkdir -p "$SPEECH_STATE_DIR" 2>/dev/null || true
-    while ! mkdir "$SPEECH_LOCK_DIR" 2>/dev/null; do
+    while ! lock_mkdir "$SPEECH_LOCK_DIR"; do
         ((stale_ticks++))
         if (( stale_ticks >= 10 )); then
             # Every ~2s of waiting, check whether the lock owner is still
@@ -685,7 +688,7 @@ speech_lock_reclaim() {
     local mutex="$SPEECH_LOCK_DIR.reclaim"
     local mutex_ttl=30 mutex_stamp="" owner="" lock_stamp=""
 
-    if ! mkdir "$mutex" 2>/dev/null; then
+    if ! lock_mkdir "$mutex"; then
         # Another waiter is reclaiming right now (its critical section lasts
         # microseconds). A mutex far older than that means the reclaimer was
         # killed inside; clear it so reclamation stays possible. A mutex

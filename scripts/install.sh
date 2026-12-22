@@ -139,6 +139,7 @@ REQUIRED_FILES=(
     "lib/code-notify/utils/click-through-store.sh"
     "lib/code-notify/utils/click-through-runtime.sh"
     "lib/code-notify/utils/click-through-resolver.sh"
+    "lib/code-notify/utils/lock.sh"
     "lib/code-notify/utils/persist.sh"
     "lib/code-notify/utils/snooze.sh"
     "lib/code-notify/utils/tmux.sh"

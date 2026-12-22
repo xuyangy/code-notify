@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# shellcheck source=lib/code-notify/utils/lock.sh
+source "${BASH_SOURCE[0]%/*}/lock.sh"
+
 USAGE_DIR="${CODE_NOTIFY_CONFIG_DIR:-$HOME/.config/code-notify}"
 USAGE_CONFIG_FILE="$USAGE_DIR/usage.json"
 USAGE_STATE_FILE="$USAGE_DIR/usage-state.json"
@@ -694,7 +697,7 @@ usage_check() {
 
 usage_check_with_lock() {
     ensure_usage_dir
-    if mkdir "$USAGE_LOCK_DIR" 2>/dev/null; then
+    if lock_mkdir "$USAGE_LOCK_DIR"; then
         trap 'rmdir "$USAGE_LOCK_DIR" 2>/dev/null || true' RETURN
         usage_check "$@"
         rmdir "$USAGE_LOCK_DIR" 2>/dev/null || true

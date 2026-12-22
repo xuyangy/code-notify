@@ -11,6 +11,9 @@
 # minimal PATH, no attached tmux client), so it embeds the absolute tmux
 # path, the server socket, and performs an explicit client lookup.
 
+# shellcheck source=lib/code-notify/utils/lock.sh
+source "${BASH_SOURCE[0]%/*}/lock.sh"
+
 # Quote a value for safe single-quoted embedding in a shell command,
 # escaping embedded single quotes: a'b -> 'a'\''b'
 tmux_focus_shell_quote() {
@@ -716,7 +719,7 @@ TMUX_BADGE_TRACE_MAX_BYTES=524288
 # lines from "<log>.1" early: acceptable for an opt-in debug log.
 tmux_badge_trace_rotate() {
     local log="$TMUX_BADGE_TRACE_LOG" lock="$TMUX_BADGE_TRACE_LOG.rotating" size
-    if ! mkdir "$lock" 2>/dev/null; then
+    if ! lock_mkdir "$lock"; then
         if [[ -n "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]]; then
             rmdir "$lock" 2>/dev/null
         fi
@@ -3638,7 +3641,7 @@ tmux_running_transition_lock_is_stale() {
 # winner revalidates the main generation before deleting it.
 tmux_running_transition_reclaim_gate_acquire() {
     local reclaimdir="$1" now token
-    if ! mkdir "$reclaimdir" 2>/dev/null; then
+    if ! lock_mkdir "$reclaimdir"; then
         if tmux_running_transition_lock_is_stale "$reclaimdir"; then
             rm -f "$reclaimdir/pid" 2>/dev/null || true
             rmdir "$reclaimdir" 2>/dev/null || true
@@ -3672,7 +3675,7 @@ tmux_running_transition_lock_acquire() {
     reclaimdir="${lockdir}.reclaim"
 
     while true; do
-        if mkdir "$lockdir" 2>/dev/null; then
+        if lock_mkdir "$lockdir"; then
             # A stale-owner reclaimer may have removed the preceding lock just
             # before this mkdir. It owns the adjacent gate until that removal
             # is complete; relinquish this still-empty candidate and retry so

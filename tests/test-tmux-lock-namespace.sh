@@ -32,12 +32,13 @@ export TMUX_PANE="%3"
     # that process has already released by the time the waiter checks, so no
     # lock directory is left behind. Later mkdirs behave normally.
     lock_mkdir_calls=0
-    mkdir() {
+    eval "$(declare -f lock_mkdir | sed '1s/lock_mkdir/real_lock_mkdir/')"
+    lock_mkdir() {
         if [[ "${!#}" == *".lock" ]] && (( lock_mkdir_calls == 0 )); then
             lock_mkdir_calls=1
             return 1
         fi
-        command mkdir "$@"
+        real_lock_mkdir "$@"
     }
 
     tmux_running_transition_lock_acquire "@2" || fail "the lock was not acquired after the holder released"

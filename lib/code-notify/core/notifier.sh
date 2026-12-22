@@ -989,7 +989,7 @@ AGY_LOCK_CHECK_EVERY=50
 agy_with_running_lock() {
     local lockdir owner attempts=0 status pidless_seen=""
     lockdir="$(agy_running_markerfile).lock"
-    while ! mkdir "$lockdir" 2>/dev/null; do
+    while ! lock_mkdir "$lockdir"; do
         attempts=$((attempts + 1))
         if (( attempts % AGY_LOCK_CHECK_EVERY == 0 )); then
             [[ -w "${lockdir%/*}" ]] || return 1

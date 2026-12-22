@@ -2253,7 +2253,12 @@ CODEX_QUESTION_TEXT=""
 if [[ "$TOOL_NAME" == "codex" && "$HOOK_TYPE" == "Question" ]]; then
     notify_alert_type_enabled "ask_user" || exit 0
     codex_question_hook_installed || exit 0
-    question=$(printf '%s' "$HOOK_DATA" | get_codex_question) || exit 0
+    # A blocking question with unreadable text still needs an answer.
+    question=$(printf '%s' "$HOOK_DATA" | get_codex_question) ||
+        question=$(printf '%s' "$HOOK_DATA" | jq -er '
+            select(.hook_event_name == "PreToolUse" and (.agent_id // "") == "")
+            | select(.tool_name | test("^(functions[.])?request_user_input$"))
+            | "blocking:Codex needs your input"' 2>/dev/null) || exit 0
     CODEX_QUESTION_KIND="${question%%:*}"
     CODEX_QUESTION_TEXT="${question#*:}"
     PROJECT_NAME="${RAW_ARG3:-$(get_codex_project_name)}"

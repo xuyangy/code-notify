@@ -295,7 +295,12 @@ PY
     fi
     codex_question '{"hook_event_name":"PostToolUse","tool_name":"functions.request_user_input_async","tool_input":{"questions":[{"title":"Object response?"}]},"tool_response":{"accepted":true}}'
     tail -n 1 "$notification_log" | grep -q 'Object response?' || fail "object response missing"
-    count=$((count + 3))
+    local unreadable="${blocking/\"question\":/\"renamed\":}"
+    codex_question "$unreadable"
+    tail -n 1 "$notification_log" | grep -q 'Codex needs your input' || fail "unreadable blocking question missing"
+    count=$((count + 4))
+    codex_question "${unreadable/\{/{\"agent_id\":\"worker\",}"
+    codex_question "${blocking/\{/{\"agent_id\":\"worker\",}"
     codex_question "${blocking/PreToolUse/PostToolUse}"
     codex_question "${background/PostToolUse/PreToolUse}"
     codex_question "${background/true/false}"

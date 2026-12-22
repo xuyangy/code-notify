@@ -37,6 +37,43 @@ fi
 
 NOTIFIER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Keep only the session and turn IDs. An interrupt can arrive after a new
+# prompt has taken over the same pane. Return 2 for a known child sharing the
+# pane, 1 for missing or malformed IDs that need the pane watch fallback.
+read_codex_turn_key() {
+    [[ -n "${TMUX:-}" && -n "${TMUX_PANE:-}" && ! -t 0 ]] || return 1
+    CODEX_TURN_KEY=""
+    if command -v jq >/dev/null 2>&1; then
+        CODEX_TURN_KEY=$(jq -er --arg event "$1" '
+            if (.agent_id | type == "string" and length > 0) then "subagent"
+            else
+                select(.hook_event_name == $event and (.agent_id == null or .agent_id == ""))
+                | [.session_id, .turn_id] | select(all(.[]; type == "string")) | join(":")
+            end
+        ' 2>/dev/null) || return 1
+    elif command -v python3 >/dev/null 2>&1; then
+        CODEX_TURN_KEY=$(python3 -I -S -c '
+import json, sys
+hook = json.load(sys.stdin)
+agent = hook.get("agent_id")
+if isinstance(agent, str) and agent:
+    print("subagent")
+elif hook.get("hook_event_name") == sys.argv[1] and agent in (None, ""):
+    print(hook["session_id"] + ":" + hook["turn_id"])
+' "$1" 2>/dev/null) || return 1
+    fi
+    [[ "$CODEX_TURN_KEY" != subagent ]] || return 2
+    [[ "$CODEX_TURN_KEY" =~ ^[a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+$ ]]
+}
+
+if [[ "$RAW_ARG1" == Interrupt && "$RAW_ARG2" == codex ]]; then
+    read_codex_turn_key Interrupt || exit 0
+    source "$NOTIFIER_DIR/../utils/tmux.sh"
+    CODE_NOTIFY_TMUX_AGENT_NAME=codex
+    tmux_running_stop interrupt "$CODEX_TURN_KEY" 2>/dev/null || true
+    exit 0
+fi
+
 # UserPromptSubmit (any agent whose installer registered the hook — Claude,
 # Codex): the user just handed this window more work, so clear its badge — the
 # accurate "no longer waiting" signal, unlike a mere glance. No notification
@@ -48,13 +85,22 @@ NOTIFIER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # events on the dedicated Antigravity path below; otherwise an agy PostToolUse
 # would be mistaken for a Claude/Codex spinner-resume hook.
 if [[ "$RAW_ARG1" != agy:* ]] && [[ "${CLAUDE_HOOK_TYPE:-$RAW_ARG1}" == "UserPromptSubmit" ]]; then
+    # A child prompt is not user engagement. Even with the running indicator
+    # disabled, tmux_prompt_submit would clear the parent's waiting badge.
+    CODEX_TURN_KEY=""
+    if [[ "$RAW_ARG2" == codex ]]; then
+        read_codex_turn_key UserPromptSubmit || {
+            [[ $? == 2 ]] && exit 0
+            CODEX_TURN_KEY=""
+        }
+    fi
     source "$NOTIFIER_DIR/../utils/tmux.sh"
     # Let tmux.sh associate the marker with the actual agent process, so an
-    # explicit tool exit can clear it even though Codex has no SessionEnd hook.
+    # explicit tool exit can clear it even without a SessionEnd hook.
     CODE_NOTIFY_TMUX_AGENT_NAME="${RAW_ARG2:-}"
     # One capture serves both halves: the event badge clears (engage-clear)
     # and the running marker — the agent is now working — replaces it.
-    tmux_prompt_submit 2>/dev/null || true
+    tmux_prompt_submit "$CODEX_TURN_KEY" 2>/dev/null || true
     exit 0
 fi
 
@@ -272,6 +318,41 @@ get_codex_project_name() {
         get_project_name_at "$payload_cwd"
     else
         get_project_name
+    fi
+}
+
+# Return only a fixed label. Commands, patches and MCP arguments can contain
+# secrets. Only Bash has a Codex-defined sandbox_permissions field.
+get_codex_approval_kind() {
+    if has_jq; then
+        jq -er '
+            select(.hook_event_name == "PermissionRequest")
+            | if .tool_name == "Bash" then
+                if (.tool_input | type == "object" and .sandbox_permissions == "require_escalated")
+                then "outside" else "command" end
+              elif .tool_name == "apply_patch" then "edit"
+              elif ((.tool_name // "") | startswith("mcp__")) then "mcp"
+              else "unknown" end
+        ' 2>/dev/null
+    elif has_python3; then
+        python3 -I -S -c '
+import json, sys
+hook = json.load(sys.stdin)
+if hook.get("hook_event_name") != "PermissionRequest":
+    sys.exit(1)
+name = hook.get("tool_name")
+args = hook.get("tool_input")
+if name == "Bash":
+    print("outside" if isinstance(args, dict) and args.get("sandbox_permissions") == "require_escalated" else "command")
+elif name == "apply_patch":
+    print("edit")
+elif isinstance(name, str) and name.startswith("mcp__"):
+    print("mcp")
+else:
+    print("unknown")
+' 2>/dev/null
+    else
+        return 1
     fi
 }
 
@@ -2074,11 +2155,15 @@ fi
 # rate-limit update below use it (classification spawns jq/python3, which is
 # the dominant pre-banner cost).
 NOTIFICATION_SUBTYPE=""
+CODEX_APPROVAL_KIND=""
 if [[ "$HOOK_TYPE" == "notification" ]]; then
     if [[ -n "$AGY_FORCED_SUBTYPE" ]]; then
         # Antigravity hooks carry no type tokens in the payload, so the
         # wrapper-declared subtype (e.g. permission_prompt) is authoritative.
         NOTIFICATION_SUBTYPE="$AGY_FORCED_SUBTYPE"
+    elif [[ "$TOOL_NAME" == "codex" && "$HOOK_DATA" == *'"PermissionRequest"'* ]] &&
+        CODEX_APPROVAL_KIND=$(printf '%s' "$HOOK_DATA" | get_codex_approval_kind); then
+        NOTIFICATION_SUBTYPE="permission_prompt"
     else
         NOTIFICATION_SUBTYPE=$(get_notification_subtype)
     fi
@@ -2579,24 +2664,37 @@ case "$HOOK_TYPE" in
                 fi
                 ;;
             "permission_prompt")
-                set_event_messages \
-                    "$TOOL_DISPLAY needs your approval" \
-                    "$TOOL_DISPLAY is waiting for approval" \
-                    "$TOOL_DISPLAY needs permission to continue" \
-                    "$TOOL_DISPLAY has an approval request" \
-                    "$TOOL_DISPLAY needs your okay" \
-                    "$TOOL_DISPLAY is paused for approval" \
-                    -- \
-                    "Attention please! $TOOL_DISPLAY needs your permission to continue" \
-                    "Hey! $TOOL_DISPLAY needs a quick approval to proceed" \
-                    "Heads up! $TOOL_DISPLAY has a permission request waiting for you" \
-                    "Excuse me! $TOOL_DISPLAY needs your authorization to continue" \
-                    "Permission required! $TOOL_DISPLAY is waiting for your approval" \
-                    "One moment! $TOOL_DISPLAY needs your go-ahead to keep going" \
-                    "Waiting on you! Please approve so $TOOL_DISPLAY can continue" \
-                    "Knock knock! A permission request in $TOOL_DISPLAY needs your okay" \
-                    "Pause here! $TOOL_DISPLAY needs your approval before moving on" \
-                    "Your call! Grant permission so $TOOL_DISPLAY can proceed"
+                case "$CODEX_APPROVAL_KIND" in
+                    outside) action="run a command outside the sandbox" ;;
+                    command) action="run a command" ;;
+                    edit) action="edit files" ;;
+                    mcp) action="use an MCP tool" ;;
+                    *) action="" ;;
+                esac
+                if [[ -n "$action" ]]; then
+                    set_event_messages \
+                        "$TOOL_DISPLAY wants to $action" -- \
+                        "$TOOL_DISPLAY is requesting permission to $action"
+                else
+                    set_event_messages \
+                        "$TOOL_DISPLAY needs your approval" \
+                        "$TOOL_DISPLAY is waiting for approval" \
+                        "$TOOL_DISPLAY needs permission to continue" \
+                        "$TOOL_DISPLAY has an approval request" \
+                        "$TOOL_DISPLAY needs your okay" \
+                        "$TOOL_DISPLAY is paused for approval" \
+                        -- \
+                        "Attention please! $TOOL_DISPLAY needs your permission to continue" \
+                        "Hey! $TOOL_DISPLAY needs a quick approval to proceed" \
+                        "Heads up! $TOOL_DISPLAY has a permission request waiting for you" \
+                        "Excuse me! $TOOL_DISPLAY needs your authorization to continue" \
+                        "Permission required! $TOOL_DISPLAY is waiting for your approval" \
+                        "One moment! $TOOL_DISPLAY needs your go-ahead to keep going" \
+                        "Waiting on you! Please approve so $TOOL_DISPLAY can continue" \
+                        "Knock knock! A permission request in $TOOL_DISPLAY needs your okay" \
+                        "Pause here! $TOOL_DISPLAY needs your approval before moving on" \
+                        "Your call! Grant permission so $TOOL_DISPLAY can proceed"
+                fi
                 ;;
             "elicitation_dialog")
                 set_event_messages \

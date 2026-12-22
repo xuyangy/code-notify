@@ -445,7 +445,7 @@ enable_single_tool() {
 
     if [[ "$tool" == "claude" ]] && claude_global_hooks_need_repair; then
         needs_repair=0
-    elif [[ "$tool" == "codex" ]] && ! has_codex_question_hooks; then
+    elif [[ "$tool" == "codex" ]] && ! has_codex_extra_hooks sync; then
         needs_repair=0
     fi
 
@@ -491,6 +491,9 @@ enable_single_tool() {
     success "$tool: ENABLED"
     if [[ "$quiet" != "quiet" ]]; then
         info "Config: $config_file"
+        if [[ "$tool" == codex ]]; then
+            info "Review new Code-Notify hooks in Codex with /hooks"
+        fi
     fi
 
     [[ "$tool" == "opencode" ]] && warn_if_opencode_omo_conflict
@@ -691,13 +694,17 @@ show_status() {
             echo "     Idle reminder: tmux-only post-completion watch when idle_prompt is enabled"
             echo "     Codex TUI notifications: disabled to avoid duplicate toasts"
             if is_notify_type_enabled "permission_prompt"; then
-                echo "     Approval alerts: ENABLED via PermissionRequest hook"
+                if has_current_codex_hooks "$CODEX_HOOKS_FILE"; then
+                    echo "     Approval alerts: ENABLED via PermissionRequest hook"
+                else
+                    echo "     Approval alerts: REPAIR NEEDED (run 'cn on codex')"
+                fi
             else
                 echo "     Approval alerts: disabled (run 'cn alerts add permission_prompt && cn on codex')"
             fi
             if ! is_notify_type_enabled "ask_user"; then
                 echo "     Question alerts: disabled (run 'cn alerts add ask_user')"
-            elif has_codex_question_hooks; then
+            elif has_codex_extra_hooks; then
                 echo "     Question alerts: enabled for blocking and asynchronous questions"
             else
                 echo "     Question alerts: run 'cn on codex' to install the question hooks"
@@ -2070,7 +2077,7 @@ add_alert_type() {
     fi
 
     if [[ "$type" == "ask_user" && -f "$CODEX_HOOKS_FILE" ]] &&
-        ! has_codex_question_hooks && is_codex_enabled; then
+        ! has_codex_extra_hooks && is_codex_enabled; then
         info "Run ${CYAN}cn on codex${RESET} once to install Codex question hooks, then review them in /hooks"
     fi
 
@@ -2090,6 +2097,9 @@ add_alert_type() {
     if [[ "$type" != "ask_user" ]]; then
         echo ""
         info "Run ${CYAN}cn on${RESET} to apply changes"
+        if [[ "$type" == permission_prompt && -d "$CODEX_HOME" ]]; then
+            info "For Codex, run ${CYAN}cn on codex${RESET} even if the CLI is absent from PATH"
+        fi
     fi
 }
 

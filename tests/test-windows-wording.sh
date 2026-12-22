@@ -76,6 +76,26 @@ try {
     }
     $notify = $Matches['notify']
 
+    if ($notify -notmatch '(?ms)^(?<body>function Get-NotificationSubtype .*?^\})') {
+        throw "could not extract Get-NotificationSubtype"
+    }
+    Invoke-Expression $Matches['body']
+    $ToolName = "codex"
+    $HookData = '{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"echo require_escalated"}}'
+    $action = $null
+    if ((Get-NotificationSubtype -ApprovalAction ([ref]$action)) -ne "permission_prompt" -or $action -ne "run a command") {
+        throw "command text must not imply escalation"
+    }
+    $HookData = '{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"sandbox_permissions":"require_escalated"}}'
+    if ((Get-NotificationSubtype) -ne "permission_prompt") { throw "escalation must bypass rate limiting" }
+    if ((Get-NotificationSubtype -ApprovalAction ([ref]$action)) -ne "permission_prompt" -or $action -ne "run a command outside the sandbox") {
+        throw "missing escalation wording"
+    }
+    $HookData = $HookData.Replace("Bash", "mcp__demo__run")
+    if ((Get-NotificationSubtype -ApprovalAction ([ref]$action)) -ne "permission_prompt" -or $action -ne "use an MCP tool") {
+        throw "MCP arguments must not imply escalation"
+    }
+
     # The CLI writes wording state under CLAUDE_HOME when set; verify that
     # behavior before checking that the notifier resolves the same root.
     $customClaudeHome = Join-Path $testRoot "custom-claude-home"

@@ -450,10 +450,10 @@ get_managed_claude_stop_failure_pattern() {
 }
 
 get_managed_codex_hook_pattern() {
-    # Question hooks share both tool events with the resume hooks. Include
-    # them for cleanup only, so they cannot satisfy a missing resume hook.
+    # Check Question and Interrupt separately during upgrades. Include them
+    # in cleanup, but never let them stand in for a required lifecycle hook.
     local actions='stop|notification|UserPromptSubmit|PostToolUse|ResumeAfterInput'
-    [[ "${1:-}" == "cleanup" ]] && actions+='|Question'
+    [[ "${1:-}" == "cleanup" ]] && actions+='|Question|Interrupt'
     printf '%s\n' '(code-notify.*notifier\.sh|\.claude[\\/]notifications[\\/]notify\.(?:ps1|sh)).*('"$actions"')\s+codex(?:\s|$)'
 }
 
@@ -2436,6 +2436,10 @@ remove_codex_tui_notifications_override() {
 
 has_current_codex_hooks() {
     local file="${1:-$CODEX_HOOKS_FILE}"
+    local permission_enabled=false
+    if [[ "${2:-}" != core-only ]] && is_notify_type_enabled permission_prompt; then
+        permission_enabled=true
+    fi
     local stop_cmd permission_cmd prompt_cmd post_tool_cmd resume_cmd pattern
     stop_cmd="$(get_global_codex_stop_command)"
     permission_cmd="$(get_global_codex_permission_command)"
@@ -2454,7 +2458,7 @@ has_current_codex_hooks() {
             --arg post_tool "$post_tool_cmd" \
             --arg resume "$resume_cmd" \
             --arg pattern "$pattern" \
-            --argjson permission_enabled "$(is_notify_type_enabled "permission_prompt" && echo true || echo false)" '
+            --argjson permission_enabled "$permission_enabled" '
             def command_matches($exact):
                 . == $exact or test($pattern);
 
@@ -2464,14 +2468,15 @@ has_current_codex_hooks() {
             any((.hooks.PreToolUse // [])[]?.hooks[]?.command?; command_matches($resume)) and
             (
                 ($permission_enabled | not) or
-                any((.hooks.PermissionRequest // [])[]?.hooks[]?.command?; command_matches($permission))
+                any(.hooks.PermissionRequest[]?; .matcher == "*" and
+                    any(.hooks[]?; .type == "command" and .command == $permission))
             )
         ' "$file" &>/dev/null
         return $?
     fi
 
     if has_python3; then
-        python3 - "$file" "$stop_cmd" "$permission_cmd" "$prompt_cmd" "$post_tool_cmd" "$resume_cmd" "$pattern" "$(is_notify_type_enabled "permission_prompt" && echo true || echo false)" << 'PYTHON' 2>/dev/null
+        python3 - "$file" "$stop_cmd" "$permission_cmd" "$prompt_cmd" "$post_tool_cmd" "$resume_cmd" "$pattern" "$permission_enabled" << 'PYTHON' 2>/dev/null
 import json
 import re
 import sys
@@ -2513,7 +2518,10 @@ if not has_command("PostToolUse", post_tool_cmd):
     raise SystemExit(1)
 if not has_command("PreToolUse", resume_cmd):
     raise SystemExit(1)
-if permission_enabled == "true" and not has_command("PermissionRequest", permission_cmd):
+if permission_enabled == "true" and not any(
+        h.get("type") == "command" and h.get("command") == permission_cmd
+        for entry in hooks.get("PermissionRequest", []) if entry.get("matcher") == "*"
+        for h in entry.get("hooks", [])):
     raise SystemExit(1)
 PYTHON
         return $?
@@ -2528,35 +2536,47 @@ PYTHON
 
     # Keep the parser-free fallback aligned with the jq/Python paths: an
     # enabled permission_prompt alert requires a PermissionRequest hook.
-    if is_notify_type_enabled "permission_prompt"; then
+    if [[ "$permission_enabled" == true ]]; then
         grep -q '"PermissionRequest"' "$file" || return 1
     fi
     return 0
 }
 
-# A working completion/approval installation can still need either question
-# hook. Check the pair for CLI repair without disabling the surviving hook.
-has_codex_question_hooks() {
+# Status checks only the question pair. During enable, require Interrupt and
+# check approvals under "*" when enabled or under any matcher for removal.
+has_codex_extra_hooks() {
     [[ -f "$CODEX_HOOKS_FILE" ]] || return 1
-    local cmd
-    cmd="$(get_notify_script) Question codex"
+    local script permission=false sync=false
+    script="$(get_notify_script)"
+    if [[ "${1:-}" == sync ]]; then
+        sync=true
+        is_notify_type_enabled permission_prompt && permission=true
+    fi
     if has_jq; then
-        jq -e --arg cmd "$cmd" --arg pre "$CODEX_QUESTION_MATCHER" --arg post "$CODEX_ASYNC_QUESTION_MATCHER" '
-            def installed($event; $matcher):
-                any(.hooks[$event][]?; .matcher == $matcher and
-                    any(.hooks[]?; .type == "command" and .command == $cmd));
-            installed("PreToolUse"; $pre) and installed("PostToolUse"; $post)
+        jq -e --arg script "$script" --arg pre "$CODEX_QUESTION_MATCHER" --arg post "$CODEX_ASYNC_QUESTION_MATCHER" \
+            --argjson sync "$sync" --argjson permission "$permission" '
+            def installed($event; $action; $matcher):
+                any(.hooks[$event][]?; ($matcher == null or .matcher == $matcher) and
+                    any(.hooks[]?; .type == "command" and .command == ($script + " " + $action + " codex")));
+            installed("PreToolUse"; "Question"; $pre) and installed("PostToolUse"; "Question"; $post) and
+            ($sync == false or (installed("Interrupt"; "Interrupt"; null) and
+                installed("PermissionRequest"; "notification"; if $permission then "*" else null end) == $permission))
         ' "$CODEX_HOOKS_FILE" &>/dev/null
     elif has_python3; then
-        python3 - "$CODEX_HOOKS_FILE" "$cmd" "$CODEX_QUESTION_MATCHER" "$CODEX_ASYNC_QUESTION_MATCHER" <<'PY' 2>/dev/null
+        python3 - "$CODEX_HOOKS_FILE" "$script" "$CODEX_QUESTION_MATCHER" "$CODEX_ASYNC_QUESTION_MATCHER" "$sync" "$permission" <<'PY' 2>/dev/null
 import json, sys
-path, cmd, pre, post = sys.argv[1:]
+path, script, pre, post, sync, permission = sys.argv[1:]
 with open(path, encoding="utf-8") as f:
     hooks = json.load(f)["hooks"]
-for event, matcher in (("PreToolUse", pre), ("PostToolUse", post)):
-    if not any(h.get("type") == "command" and h.get("command") == cmd
-               for entry in hooks.get(event, []) if entry.get("matcher") == matcher
-               for h in entry.get("hooks", [])):
+def installed(event, action, matcher=None):
+    return any(h.get("type") == "command" and h.get("command") == f"{script} {action} codex"
+               for entry in hooks.get(event, []) if matcher is None or entry.get("matcher") == matcher
+               for h in entry.get("hooks", []))
+if not installed("PreToolUse", "Question", pre) or not installed("PostToolUse", "Question", post):
+    sys.exit(1)
+if sync == "true":
+    enabled = permission == "true"
+    if not installed("Interrupt", "Interrupt") or installed("PermissionRequest", "notification", "*" if enabled else None) != enabled:
         sys.exit(1)
 PY
     else
@@ -2568,8 +2588,9 @@ update_codex_hooks_file() {
     local mode="$1"
     local file="$2"
     local stop_cmd permission_cmd prompt_cmd post_tool_cmd resume_cmd pattern permission_enabled
-    local question_cmd
+    local question_cmd interrupt_cmd
     question_cmd="$(get_notify_script) Question codex"
+    interrupt_cmd="$(get_notify_script) Interrupt codex"
     stop_cmd="$(get_global_codex_stop_command)"
     permission_cmd="$(get_global_codex_permission_command)"
     prompt_cmd="$(get_global_codex_prompt_command)"
@@ -2599,6 +2620,7 @@ update_codex_hooks_file() {
                                         (.command // "") == $post_tool or
                                         (.command // "") == $resume or
                                         (.command // "") == $question or
+                                        (.command // "") == $interrupt or
                                         ((.command // "") | test($pattern))
                                     )
                                 ) | not
@@ -2612,16 +2634,21 @@ update_codex_hooks_file() {
 
             .hooks = (if (.hooks | type) == "object" then .hooks else {} end) |
             .hooks.Stop = (.hooks.Stop | strip_managed($stop; $permission; $prompt; $post_tool; $resume; $pattern)) |
+            .hooks.Interrupt = (.hooks.Interrupt | strip_managed($stop; $permission; $prompt; $post_tool; $resume; $pattern)) |
             .hooks.PermissionRequest = (.hooks.PermissionRequest | strip_managed($stop; $permission; $prompt; $post_tool; $resume; $pattern)) |
             .hooks.UserPromptSubmit = (.hooks.UserPromptSubmit | strip_managed($stop; $permission; $prompt; $post_tool; $resume; $pattern)) |
             .hooks.PostToolUse = (.hooks.PostToolUse | strip_managed($stop; $permission; $prompt; $post_tool; $resume; $pattern)) |
             .hooks.PreToolUse = (.hooks.PreToolUse | strip_managed($stop; $permission; $prompt; $post_tool; $resume; $pattern)) |
             if (.hooks.Stop | length) == 0 then del(.hooks.Stop) else . end |
+            if (.hooks.Interrupt | length) == 0 then del(.hooks.Interrupt) else . end |
             if (.hooks.PermissionRequest | length) == 0 then del(.hooks.PermissionRequest) else . end |
             if (.hooks.UserPromptSubmit | length) == 0 then del(.hooks.UserPromptSubmit) else . end |
             if (.hooks.PostToolUse | length) == 0 then del(.hooks.PostToolUse) else . end |
             if (.hooks.PreToolUse | length) == 0 then del(.hooks.PreToolUse) else . end |
             if $mode == "enable" then
+                .hooks.Interrupt += [{
+                    "hooks": [{"type": "command", "command": $interrupt, "timeout": 3}]
+                }] |
                 .hooks.Stop = ((.hooks.Stop // []) + [{
                     "hooks": [{
                         "type": "command",
@@ -2688,6 +2715,7 @@ update_codex_hooks_file() {
           --arg post_tool "$post_tool_cmd" \
           --arg resume "$resume_cmd" \
           --arg question "$question_cmd" \
+          --arg interrupt "$interrupt_cmd" \
           --arg question_matcher "$CODEX_QUESTION_MATCHER" \
           --arg async_matcher "$CODEX_ASYNC_QUESTION_MATCHER" \
           --arg pattern "$pattern" \
@@ -2699,14 +2727,14 @@ update_codex_hooks_file() {
         local tmp_json
         tmp_json=$(mktemp "$(dirname "$file")/.tmp.XXXXXX") || return 1
         python3 - "$file" "$mode" "$stop_cmd" "$permission_cmd" "$prompt_cmd" "$post_tool_cmd" "$resume_cmd" "$pattern" "$permission_enabled" "$tmp_json" \
-            "$question_cmd" "$CODEX_QUESTION_MATCHER" "$CODEX_ASYNC_QUESTION_MATCHER" << 'PYTHON' || {
+            "$question_cmd" "$CODEX_QUESTION_MATCHER" "$CODEX_ASYNC_QUESTION_MATCHER" "$interrupt_cmd" << 'PYTHON' || {
 import json
 import os
 import re
 import sys
 
 file_path, mode, stop_cmd, permission_cmd, prompt_cmd, post_tool_cmd, resume_cmd, pattern, permission_enabled, tmp_path = sys.argv[1:11]
-question_cmd, question_matcher, async_matcher = sys.argv[11:]
+question_cmd, question_matcher, async_matcher, interrupt_cmd = sys.argv[11:]
 
 try:
     with open(file_path, "r", encoding="utf-8") as fh:
@@ -2754,6 +2782,7 @@ def strip_managed(entries):
                         or command == post_tool_cmd
                         or command == resume_cmd
                         or command == question_cmd
+                        or command == interrupt_cmd
                         or regex.search(command)
                     )
                 ):
@@ -2766,6 +2795,9 @@ def strip_managed(entries):
     return cleaned
 
 hooks["Stop"] = strip_managed(hooks.get("Stop", []))
+hooks["Interrupt"] = strip_managed(hooks.get("Interrupt", []))
+if not hooks["Interrupt"]:
+    hooks.pop("Interrupt", None)
 hooks["PermissionRequest"] = strip_managed(hooks.get("PermissionRequest", []))
 hooks["UserPromptSubmit"] = strip_managed(hooks.get("UserPromptSubmit", []))
 hooks["PostToolUse"] = strip_managed(hooks.get("PostToolUse", []))
@@ -2782,6 +2814,9 @@ if not hooks.get("PreToolUse"):
     hooks.pop("PreToolUse", None)
 
 if mode == "enable":
+    hooks.setdefault("Interrupt", []).append({
+        "hooks": [{"type": "command", "command": interrupt_cmd, "timeout": 3}],
+    })
     hooks["Stop"] = list(hooks.get("Stop", [])) + [{
         "hooks": [{
             "type": "command",
@@ -2855,7 +2890,7 @@ PYTHON
 
 # Check if Codex notifications are enabled
 is_codex_enabled() {
-    has_current_codex_hooks "$CODEX_HOOKS_FILE"
+    has_current_codex_hooks "$CODEX_HOOKS_FILE" core-only
 }
 
 # Enable Codex notifications

@@ -3036,6 +3036,7 @@ function Get-ProjectNameForNotification {
 }
 
 function Get-NotificationSubtype {
+    param([ref]$ApprovalAction)
     # Match approval/permission tokens against the structured type field when
     # the payload has one, so free-form message text containing words like
     # "permission" or "approved" can't misclassify (and bypass rate limiting).
@@ -3043,6 +3044,24 @@ function Get-NotificationSubtype {
     $typeField = $null
     try {
         $parsed = $HookData | ConvertFrom-Json -ErrorAction Stop
+        if ($ToolName -eq "codex" -and $parsed.hook_event_name -ceq "PermissionRequest") {
+            if ($ApprovalAction) {
+                # Only use fixed phrases. MCP arguments are tool-defined and
+                # can include their own sandbox_permissions key.
+                $ApprovalAction.Value = switch -CaseSensitive -Wildcard ($parsed.tool_name) {
+                    "Bash" {
+                        if ($parsed.tool_input.sandbox_permissions -ceq "require_escalated") {
+                            "run a command outside the sandbox"
+                        } else {
+                            "run a command"
+                        }
+                    }
+                    "apply_patch" { "edit files" }
+                    "mcp__*" { "use an MCP tool" }
+                }
+            }
+            return "permission_prompt"
+        }
         foreach ($key in @("type", "notification_type")) {
             $prop = $parsed.PSObject.Properties[$key]
             if ($prop -and $prop.Value -is [string] -and $prop.Value) {
@@ -3586,7 +3605,8 @@ switch ($HookType.ToLower()) {
     "notification" {
         $Title = "$ToolDisplay - Input Required"
         $Message = $null
-        switch (Get-NotificationSubtype) {
+        $codexAction = $null
+        switch (Get-NotificationSubtype -ApprovalAction ([ref]$codexAction)) {
             "idle_prompt" {
                 $shortPool = @(
                     "$ToolDisplay is idle in $ProjectName",
@@ -3610,6 +3630,11 @@ switch ($HookType.ToLower()) {
                 )
             }
             "permission_prompt" {
+                if ($codexAction) {
+                    $shortPool = @("$ToolDisplay wants to $codexAction in $ProjectName")
+                    $longPool = @("$ToolDisplay is requesting permission to $codexAction in $ProjectName")
+                    break
+                }
                 $shortPool = @(
                     "$ToolDisplay needs your approval in $ProjectName",
                     "$ToolDisplay is waiting for approval in $ProjectName",

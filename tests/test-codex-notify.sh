@@ -220,7 +220,7 @@ codex_question() {
     printf '%s' "$1" | PATH="$fake_bin:$PATH" bash "$NOTIFIER" Question codex
 }
 
-check_question_hooks() (
+check_codex_hooks() (
     source "$SCRIPT_DIR/../lib/code-notify/core/config.sh"
     if [[ "$1" == python ]]; then
         has_jq() { return 1; }
@@ -230,6 +230,34 @@ check_question_hooks() (
         }
         export -f command
     fi
+    # Codex can request approval twice for the same command in one turn.
+    # Only the second request in this pair asks to leave the sandbox.
+    local initial escalated start
+    initial='{"hook_event_name":"PermissionRequest","turn_id":"t","tool_name":"Bash","tool_input":{"command":"echo private-marker require_escalated idle_prompt"}}'
+    escalated='{"hook_event_name":"PermissionRequest","turn_id":"t","tool_name":"Bash","tool_input":{"command":"echo private-marker require_escalated idle_prompt","sandbox_permissions":"require_escalated"}}'
+    start=$(wc -l < "$notification_log")
+    approval_notice() {
+        printf '%s' "$1" | PATH="$fake_bin:$PATH" bash "$NOTIFIER" notification codex demo
+    }
+    CODE_NOTIFY_BANNER_WORDING=short approval_notice "$initial"
+    tail -1 "$notification_log" | grep -q 'Codex wants to run a command' || fail "missing command request"
+    if tail -1 "$notification_log" | grep -q 'outside the sandbox'; then fail "command text implied escalation"; fi
+    CODE_NOTIFY_BANNER_WORDING=long approval_notice "$escalated"
+    tail -1 "$notification_log" | grep -q 'permission to run a command outside the sandbox' || fail "missing escalation"
+    approval_notice "${escalated/Bash/mcp__demo__run}"
+    tail -1 "$notification_log" | grep -q 'use an MCP tool' || fail "MCP argument implied escalation"
+    approval_notice "${initial/Bash/apply_patch}"
+    tail -1 "$notification_log" | grep -q 'edit files' || fail "missing edit request"
+    approval_notice "${initial/Bash/unknown}"
+    CODE_NOTIFY_BANNER_WORDING=short approval_notice '{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":"require_escalated"}'
+    tail -1 "$notification_log" | grep -q 'Codex wants to run a command' || fail "non-object input lost Bash wording"
+    if tail -1 "$notification_log" | grep -q 'outside the sandbox'; then fail "invalid input implied escalation"; fi
+    approval_notice '{"agent_id":"worker","hook_event_name":"PermissionRequest","tool_name":"apply_patch"}'
+    tail -1 "$notification_log" | grep -q 'edit files' || fail "lost subagent approval"
+    [[ $(wc -l < "$notification_log") -eq $((start + 7)) ]] || fail "lost approval notification"
+    if grep -q private-marker "$notification_log"; then fail "leaked command text"; fi
+    pass "Codex distinguishes approval requests without showing arguments ($1)"
+
     printf '%s\n' '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"/custom/notify.sh Question codex"}]}]}}' > "$CODEX_HOOKS_FILE"
     set_notify_types 'permission_prompt'
     enable_codex_hooks
@@ -296,8 +324,8 @@ PY
     pass "Codex question matching, live toggles, acceptance, and cleanup ($1)"
 )
 
-if command -v jq >/dev/null 2>&1; then check_question_hooks jq; fi
-check_question_hooks python
+if command -v jq >/dev/null 2>&1; then check_codex_hooks jq; fi
+check_codex_hooks python
 
 if command -v tmux >/dev/null 2>&1; then
     (
@@ -327,5 +355,59 @@ if command -v tmux >/dev/null 2>&1; then
         bash "$NOTIFIER" PostToolUse codex
         [[ $(running_state) =~ ^[0-9]+\|$ ]] || fail "answer did not resume: $(running_state)"
         pass "Codex keeps running for async questions and pauses until a blocking answer"
+
+        turn_event() {
+            printf '{"hook_event_name":"%s","session_id":"%s","turn_id":"%s"}' "$1" "${3:-session}" "$2" |
+                bash "$NOTIFIER" "$1" codex
+        }
+        child_prompt() {
+            printf '%s' '{"hook_event_name":"UserPromptSubmit","agent_id":"worker","turn_id":"child","session_id":"other"}' |
+                bash "$NOTIFIER" UserPromptSubmit codex
+        }
+        parent_state() {
+            tmux display-message -p -t "$TMUX_PANE" '#{@code_notify_codex_turn}|#{@code_notify_run_gen}|#{@code_notify_resume_pending}|#{@code_notify_badged_name}|#{window_name}'
+        }
+        notices=$(wc -l < "$notification_log")
+        turn_event UserPromptSubmit first
+        parent=$(parent_state)
+        child_prompt
+        [[ $(parent_state) == "$parent" ]] || fail "subagent changed running turn"
+        turn_event UserPromptSubmit second
+        turn_event Interrupt first
+        turn_event Interrupt second other-session
+        printf '{}' | bash "$NOTIFIER" Interrupt codex
+        [[ $(running_state) =~ ^[0-9]+\|$ ]] || fail "late interrupt cleared the next turn"
+        turn_event Interrupt second
+        [[ $(running_state) == '|' ]] || fail "interrupt left the indicator up"
+        [[ $(tmux display-message -p '#{@code_notify_settle_pane}|#{@code_notify_idle_watch}|#{@code_notify_queued_prompt}') == '||' ]] ||
+            fail "interrupt left a completion or idle watch"
+        [[ $(wc -l < "$notification_log") -eq $notices ]] || fail "interrupt sent a notification"
+
+        # Exercise the Python fallback with a paused question.
+        command() {
+            if [[ "$1" == -v && "${2:-}" == jq ]]; then return 1; fi
+            builtin command "$@"
+        }
+        export -f command
+        turn_event UserPromptSubmit third
+        codex_question "$blocking"
+        [[ $(running_state) =~ ^\|[0-9]+$ ]] || fail "question did not pause"
+        parent=$(parent_state)
+        [[ -n $(tmux display-message -p '#{@code_notify_badged_name}') ]] || fail "missing question badge"
+        CODE_NOTIFY_TMUX_RUNNING=false child_prompt
+        [[ $(parent_state) == "$parent" ]] || fail "subagent cleared badge with running disabled"
+        child_prompt
+        [[ $(parent_state) == "$parent" ]] || fail "subagent cleared paused question"
+        turn_event Interrupt second
+        [[ $(running_state) =~ ^\|[0-9]+$ ]] || fail "late interrupt cleared an active question"
+        turn_event Interrupt third
+        bash "$NOTIFIER" PostToolUse codex
+        [[ $(running_state) == '|' ]] || fail "interrupted question resumed"
+        [[ -z $(tmux display-message -p '#{@code_notify_badged_name}') ]] || fail "stale question badge"
+        printf '%s' '{"hook_event_name":"UserPromptSubmit","agent_id":42}' | bash "$NOTIFIER" UserPromptSubmit codex
+        [[ $(running_state) =~ ^[0-9]+\|$ ]] || fail "malformed agent ID skipped pane fallback"
+        [[ -z $(tmux display-message -p '#{@code_notify_codex_turn}') ]] || fail "malformed IDs claimed ownership"
+        pass "Codex subagent prompts preserve parent turns and waiting badges"
+        pass "Codex interrupts silently retire only the matching turn or question"
     )
 fi

@@ -306,6 +306,13 @@ else
     test_fail "codex payload parsing failed"
 fi
 
+test_start "Codex interrupt after input resumes"
+if run_test_script tests/test-codex-interrupt-resume.sh; then
+    test_pass
+else
+    test_fail "Codex interrupt after input resumes failed"
+fi
+
 test_start "Codex question hook upgrades"
 if run_test_script tests/test-codex-question-upgrade.sh; then
     test_pass

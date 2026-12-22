@@ -234,7 +234,9 @@ is_tool_installed() {
             detect_claude_code &> /dev/null
             ;;
         "codex")
-            detect_codex &> /dev/null
+            # Explicit setup and status can use an existing Codex home even
+            # when the client bundles its CLI. Bulk discovery stays PATH-based.
+            [[ -d "${CODEX_HOME:-$HOME/.codex}" ]] || detect_codex &> /dev/null
             ;;
         "gemini")
             detect_gemini_cli &> /dev/null

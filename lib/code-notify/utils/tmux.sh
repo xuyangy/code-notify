@@ -907,12 +907,8 @@ TMUX_DIALOG_NOTIFY_SECONDS="${CODE_NOTIFY_TMUX_DIALOG_NOTIFY_SECONDS:-5}"
 TMUX_DIALOG_FAST_POLL_SECONDS="${CODE_NOTIFY_TMUX_DIALOG_FAST_POLL_SECONDS:-3}"
 TMUX_DIALOG_FAST_POLL_INTERVAL="${CODE_NOTIFY_TMUX_DIALOG_FAST_POLL_INTERVAL:-0.5}"
 # Agents whose running marker additionally gets an interrupt watch
-# (pipe-separated names as passed by the hooks). Cancelling a turn with Escape
-# fires no hook at all — Claude Code's Stop is documented not to run when the
-# stop was a user interrupt — so the marker, and the spinner it renders, would
-# stand until the next prompt or the 4-hour TTL. The queued-prompt preserve
-# (see tmux_running_stop) only covers the interrupt whose user then submits
-# again; an interrupt the user walks away from has no other clear path.
+# (pipe-separated names as passed by the hooks). This covers agents without
+# an interrupt hook and Codex sessions where the hook is missing or untrusted.
 #
 # For agents listed here, while the running marker is fresh the agent-exit
 # sweep captures the recorded pane and looks for the agent's own interrupt line
@@ -1424,9 +1420,17 @@ tmux_running_interrupt_arm() {
     local markerfile="${CODE_NOTIFY_TMUX_RUNNING_MARKERFILE:-}"
     local pane_re='^%[0-9]+$'
     # A fresh turn never inherits the previous turn's stillness countdown.
-    # All four writes go out in one tmux call, in this order.
+    # Batch the native interrupt identity with the pane watch updates. It
+    # survives input pauses and is replaced on every fresh turn.
     local -a ops=(set-option -wu -t "$window_id" @code_notify_interrupt_fp \;
         set-option -wu -t "$window_id" @code_notify_interrupt_since \;)
+    if [[ "$agent" == codex && -n "${3:-}" ]]; then
+        ops+=(set-option -w -t "$window_id" @code_notify_codex_turn "$pane_id:$3" \;)
+    elif [[ "$agent" != codex || "${4:-}" != resume ]]; then
+        # A hook resume re-arms the watch within the same Codex turn.
+        # Fresh starts without a key must discard any previous owner.
+        ops+=(set-option -wu -t "$window_id" @code_notify_codex_turn \;)
+    fi
     if [[ -n "$markerfile" ]]; then
         ops+=(set-option -w -t "$window_id" @code_notify_interrupt_markerfile "$markerfile" \;)
     else
@@ -3428,7 +3432,7 @@ tmux_sessions_line_disarm() {
 tmux_running_gen_set() {
     local window_id="$1"
     tmux set-option -w -t "$window_id" @code_notify_run_gen \
-        "$$.$(date +%s).${RANDOM:-0}.${RANDOM:-0}" 2>/dev/null
+        "$$.${2:-$(date +%s)}.${RANDOM:-0}.${RANDOM:-0}" 2>/dev/null
     tmux_badge_trace "$window_id" running-on
     return 0
 }
@@ -3485,7 +3489,7 @@ tmux_running_start() {
     tmux_idle_watch_disarm "$window_id"
     tmux_running_settle_arm "$window_id" "$pane_id"
     tmux_running_dialog_arm "$window_id" "$pane_id"
-    tmux_running_interrupt_arm "$window_id" "$pane_id"
+    tmux_running_interrupt_arm "$window_id" "$pane_id" "" "${1:-}"
     if (( spinner )); then
         tmux_agent_exit_track "$window_id"
         tmux_spinner_arm
@@ -3819,7 +3823,7 @@ tmux_prompt_submit() {
         tmux_running_transition_lock_release "$transition_lock" "$transition_token"
         return 0
     fi
-    tmux_running_gen_set "$window_id"
+    tmux_running_gen_set "$window_id" "$now_epoch"
     # Drop the input pause and the idle watch in one tmux call (the same
     # clears as tmux_idle_watch_disarm and the pause teardown).
     tmux set-option -wu -t "$window_id" @code_notify_resume_pending \; \
@@ -3828,7 +3832,7 @@ tmux_prompt_submit() {
     tmux_resume_flag_clear "$window_id"
     tmux_running_settle_arm "$window_id" "$TMUX_PANE"
     tmux_running_dialog_arm "$window_id" "$TMUX_PANE"
-    tmux_running_interrupt_arm "$window_id" "$TMUX_PANE"
+    tmux_running_interrupt_arm "$window_id" "$TMUX_PANE" "${1:-}"
     if (( spinner )); then
         # Arm the snippet (a show-options no-op when already armed).
         tmux_agent_exit_track "$window_id"
@@ -3888,7 +3892,24 @@ tmux_running_stop() {
         tmux_running_transition_lock_release "$transition_lock" "$transition_token"
         return 0
     fi
-    if [[ "$honor_queued" == "consume-queued-prompt" ]]; then
+    if [[ "$honor_queued" == interrupt ]]; then
+        # Under the transition lock, reject late hooks from a previous turn
+        # or another pane. A completed turn's badge and idle watch stay intact.
+        local owner running pending
+        IFS='|' read -r owner running pending <<< "$(tmux display-message -p -t "$window_id" \
+            '#{@code_notify_codex_turn}|#{@code_notify_running}|#{@code_notify_resume_pending}' 2>/dev/null)"
+        # Blocking questions have a pane flag but no resume poll snapshot.
+        if [[ -z "${2:-}" || "$owner" != "$pane_id:$2" ]] ||
+            [[ -z "$running" && ( -z "$pending" || ! -e "$(tmux_resume_flag_path "$window_id").$pane_id" ) ]]; then
+            tmux_running_transition_lock_release "$transition_lock" "$transition_token"
+            return 0
+        fi
+        tmux set-option -wu -t "$window_id" @code_notify_codex_turn \; \
+            set-option -wu -t "$window_id" @code_notify_queued_prompt 2>/dev/null
+        if [[ -z "$running" ]]; then
+            tmux_badge_clear_locked "$window_id"
+        fi
+    elif [[ "$honor_queued" == "consume-queued-prompt" ]]; then
         local queued now_queued
         queued=$(tmux show-options -wqv -t "$window_id" @code_notify_queued_prompt 2>/dev/null)
         if [[ "$queued" =~ ^[0-9]+$ ]]; then
@@ -3929,7 +3950,12 @@ tmux_running_stop() {
     # window, and a synthetic notifier run (idle nudge, settle completion)
     # has no agent ancestry to re-resolve the PID from. An untrack that
     # nothing re-arms would orphan that badge forever once the agent exits.
-    tmux set-option -wu -t "$window_id" @code_notify_resume_pending 2>/dev/null
+    if [[ "$honor_queued" == consume-queued-prompt ]]; then
+        tmux set-option -wu -t "$window_id" @code_notify_codex_turn \; \
+            set-option -wu -t "$window_id" @code_notify_resume_pending 2>/dev/null
+    else
+        tmux set-option -wu -t "$window_id" @code_notify_resume_pending 2>/dev/null
+    fi
     tmux_resume_flag_clear "$window_id"
     tmux set-option -wu -t "$window_id" @code_notify_pause_fp 2>/dev/null
     tmux_running_settle_disarm "$window_id"
@@ -4143,7 +4169,7 @@ tmux_running_resume_after_input() {
     pending=$(tmux show-options -wqv -t "$window_id" @code_notify_resume_pending 2>/dev/null)
     [[ -n "$pending" ]] || return 0
 
-    tmux_running_start
+    tmux_running_start resume
     return 0
 }
 

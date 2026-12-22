@@ -18,6 +18,9 @@ mkdir -p "$HOME" "$test_dir/racy" "$test_dir/silent" "$test_dir/say"
 REAL_MKDIR="$(command -v mkdir)"
 export REAL_MKDIR
 
+# The stubs build on the system mkdir, which can be a racy one itself, so they
+# take only the directory it says it created as success.
+
 # Checks first, creates later, and calls an existing directory a success.
 cat > "$test_dir/racy/mkdir" <<'STUB'
 #!/bin/bash
@@ -29,7 +32,7 @@ case "${1:-}" in
 esac
 [[ ! -e "$1" ]] || exit 1
 sleep 0.3
-if "$REAL_MKDIR" "$1" 2>/dev/null; then
+if [[ -n "$("$REAL_MKDIR" -v "$1" 2>/dev/null)" ]]; then
     [[ "$verbose" == 0 ]] || echo "mkdir: created directory '$1'"
 fi
 [[ -d "$1" ]]
@@ -39,7 +42,7 @@ cat > "$test_dir/silent/mkdir" <<'STUB'
 #!/bin/bash
 [[ "${1:-}" != "--version" ]] || exit 1
 [[ "${1:-}" != "-v" ]] || shift
-exec "$REAL_MKDIR" "$@"
+[[ -n "$("$REAL_MKDIR" -v "$1" 2>/dev/null)" ]]
 STUB
 cat > "$test_dir/say/say" <<'STUB'
 #!/bin/bash

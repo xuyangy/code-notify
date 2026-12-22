@@ -73,6 +73,9 @@ ${BOLD}ALERT TYPES:${RESET}
 
     Notification types: ${CYAN}idle_prompt${RESET} (default), ${CYAN}permission_prompt${RESET}, ${CYAN}auth_success${RESET}, ${CYAN}elicitation_dialog${RESET}, ${CYAN}ask_user${RESET}
     Claude events: ${CYAN}SubagentStart${RESET}, ${CYAN}SubagentStop${RESET}, ${CYAN}TeammateIdle${RESET}, ${CYAN}TaskCreated${RESET}, ${CYAN}TaskCompleted${RESET}
+    ask_user or permission_prompt also alerts when a Claude agent needs input.
+    Claude usage limit alerts are always on, also when Claude waits for Enter to
+    resume or stops retrying.
     Use ask_user for Claude and Codex questions. Run cn on codex once to
     install the question hooks, then review them in /hooks.
     CODE_NOTIFY_CODEX_SUPPRESS_AUTO_REVIEW=true filters likely automatic

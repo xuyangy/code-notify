@@ -47,7 +47,7 @@ def has_command(event, matcher, command):
     return False
 
 expected = {
-    "Notification": ("idle_prompt", f"{notify_script} notification claude"),
+    "Notification": ("idle_prompt|agent_needs_input|quota_auto_resume_stale|quota_auto_resume_disabled", f"{notify_script} notification claude"),
     "Stop": ("", f"{notify_script} stop claude"),
     "SubagentStop": ("", f"{notify_script} SubagentStop claude"),
     "TeammateIdle": ("", f"{notify_script} TeammateIdle claude"),
@@ -130,7 +130,7 @@ if any(
 PYTHON
 
 remove_notify_type "idle_prompt"
-[[ "$(get_notify_matcher)" == "" ]] || fail "notification matcher should be empty after removing the last Notification subtype"
+[[ "$(get_notify_matcher)" == "agent_needs_input|quota_auto_resume_stale|quota_auto_resume_disabled" ]] || fail "notification matcher should keep only the mandatory types after removing the last Notification subtype"
 enable_hooks_in_settings
 
 python3 - "$GLOBAL_SETTINGS_FILE" "$notify_script" <<'PYTHON'
@@ -141,8 +141,8 @@ settings_file, notify_script = sys.argv[1:3]
 with open(settings_file, "r") as fh:
     hooks = json.load(fh).get("hooks", {})
 
-if "Notification" in hooks:
-    raise SystemExit("Notification hook should not be installed for event-only alert config")
+if [entry.get("matcher") for entry in hooks.get("Notification", [])] != ["agent_needs_input|quota_auto_resume_stale|quota_auto_resume_disabled"]:
+    raise SystemExit("event-only alert config should install only the mandatory types")
 
 for event in ("SubagentStop", "TeammateIdle", "TaskCompleted"):
     command = f"{notify_script} {event} claude"

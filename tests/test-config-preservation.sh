@@ -447,7 +447,7 @@ EOF
             exit 1
         }
 
-        grep -q '"matcher": "idle_prompt"' "$GLOBAL_SETTINGS_FILE" || {
+        grep -q '"matcher": "idle_prompt|agent_needs_input|quota_auto_resume_stale|quota_auto_resume_disabled"' "$GLOBAL_SETTINGS_FILE" || {
             echo "❌ $tool: code-notify Notification hook was not added"
             cat "$GLOBAL_SETTINGS_FILE"
             exit 1
@@ -1191,7 +1191,7 @@ EOF
             exit 1
         fi
 
-        grep -qF "\"matcher\": \"idle_prompt\"" "$GLOBAL_SETTINGS_FILE" || {
+        grep -qF "\"matcher\": \"idle_prompt|agent_needs_input|quota_auto_resume_stale|quota_auto_resume_disabled\"" "$GLOBAL_SETTINGS_FILE" || {
             echo "❌ Repaired Claude config did not restore idle_prompt matcher"
             cat "$GLOBAL_SETTINGS_FILE"
             exit 1
@@ -1289,7 +1289,7 @@ EOF
             exit 1
         }
 
-        grep -qF "\"matcher\": \"idle_prompt\"" "$GLOBAL_SETTINGS_FILE" || {
+        grep -qF "\"matcher\": \"idle_prompt|agent_needs_input|quota_auto_resume_stale|quota_auto_resume_disabled\"" "$GLOBAL_SETTINGS_FILE" || {
             echo "❌ Alternate-path Claude config did not restore idle_prompt matcher"
             cat "$GLOBAL_SETTINGS_FILE"
             exit 1

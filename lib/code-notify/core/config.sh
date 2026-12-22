@@ -573,14 +573,14 @@ PYTHON
 # input request back to the running indicator. Keeping this in enablement
 # detection makes `cn on claude` repair pre-existing installations instead of
 # reporting them as already enabled and leaving the new hooks absent.
-has_empty_matcher_lifecycle_command() {
-    local file="$1" event="$2" command="$3"
+has_claude_command_for_matcher() {
+    local file="$1" event="$2" command="$3" matcher="$4"
     [[ -f "$file" ]] || return 1
 
     if has_jq; then
-        jq -e --arg event "$event" --arg command "$command" '
+        jq -e --arg event "$event" --arg command "$command" --arg matcher "$matcher" '
             any((.hooks[$event] // [])[]?;
-                (.matcher // "") == "" and
+                (.matcher // "") == $matcher and
                 any(.hooks[]?; (.type // "") == "command" and (.command // "") == $command)
             )
         ' "$file" >/dev/null 2>&1
@@ -588,11 +588,11 @@ has_empty_matcher_lifecycle_command() {
     fi
 
     if has_python3; then
-        python3 - "$file" "$event" "$command" << 'PYTHON' 2>/dev/null
+        python3 - "$file" "$event" "$command" "$matcher" << 'PYTHON' 2>/dev/null
 import json
 import sys
 
-file_path, event, command = sys.argv[1:4]
+file_path, event, command, matcher = sys.argv[1:5]
 try:
     with open(file_path, "r", encoding="utf-8") as fh:
         hooks = json.load(fh).get("hooks", {})
@@ -600,7 +600,7 @@ except Exception:
     raise SystemExit(1)
 
 for entry in hooks.get(event, []):
-    if not isinstance(entry, dict) or entry.get("matcher", "") != "":
+    if not isinstance(entry, dict) or entry.get("matcher", "") != matcher:
         continue
     for hook in entry.get("hooks", []):
         if isinstance(hook, dict) and hook.get("type") == "command" and hook.get("command") == command:
@@ -611,6 +611,20 @@ PYTHON
     fi
 
     grep -qF "\"command\": \"$command\"" "$file"
+}
+
+has_empty_matcher_lifecycle_command() {
+    has_claude_command_for_matcher "$1" "$2" "$3" ""
+}
+
+# The question hook is present exactly when ask_user is enabled.
+has_expected_claude_ask_user_hook() {
+    local file="$1" command="$2"
+    if is_notify_type_enabled "ask_user"; then
+        has_claude_command_for_matcher "$file" "PreToolUse" "$command" "AskUserQuestion"
+    else
+        ! has_claude_command_for_matcher "$file" "PreToolUse" "$command" "AskUserQuestion"
+    fi
 }
 
 has_current_global_claude_hooks() {
@@ -626,6 +640,7 @@ has_current_global_claude_hooks() {
     has_empty_matcher_lifecycle_command "$file" "PostToolUse" "$(get_global_claude_post_tool_command)" || return 1
     has_empty_matcher_lifecycle_command "$file" "PreToolUse" "$(get_global_claude_resume_after_input_command)" || return 1
     has_empty_matcher_lifecycle_command "$file" "StopFailure" "$(get_global_claude_stop_failure_command)" || return 1
+    has_expected_claude_ask_user_hook "$file" "$(get_global_claude_pre_tool_use_command)" || return 1
     has_expected_claude_permission_request_hook "$file" "$(get_global_claude_notify_command)"
 }
 
@@ -644,6 +659,7 @@ has_current_project_claude_hooks() {
     has_empty_matcher_lifecycle_command "$file" "PostToolUse" "$(get_project_claude_post_tool_command "$project_name")" || return 1
     has_empty_matcher_lifecycle_command "$file" "PreToolUse" "$(get_project_claude_resume_after_input_command "$project_name")" || return 1
     has_empty_matcher_lifecycle_command "$file" "StopFailure" "$(get_project_claude_stop_failure_command "$project_name")" || return 1
+    has_expected_claude_ask_user_hook "$file" "$(get_project_claude_pre_tool_use_command "$project_name")" || return 1
     has_expected_claude_permission_request_hook "$file" "$(get_project_claude_notify_command "$project_name")"
 }
 
@@ -722,6 +738,27 @@ PYTHON
     grep -qE 'claude-notify|code-notify.*notifier\.sh|\.claude[\\/]+notifications[\\/]+notify\.(ps1|sh)' "$file"
 }
 
+# Whether code-notify's Claude hooks are installed but differ from what this
+# version and the current alert types would install. They still fire, so they
+# are not disabled; `cn on claude` refreshes them.
+claude_global_hooks_are_outdated() {
+    has_any_managed_claude_hooks "$GLOBAL_SETTINGS_FILE" &&
+        ! has_current_global_claude_hooks "$GLOBAL_SETTINGS_FILE"
+}
+
+# The same for the current project. A project at the home directory shares its
+# settings file with the global install, which is not a project install.
+has_managed_claude_project_hooks() {
+    local project_settings
+    project_settings="$(get_project_root 2>/dev/null || echo "$PWD")/$PROJECT_SETTINGS_FILE"
+    [[ ! "$project_settings" -ef "$GLOBAL_SETTINGS_FILE" ]] &&
+        has_any_managed_claude_hooks "$project_settings"
+}
+
+claude_project_hooks_are_outdated() {
+    has_managed_claude_project_hooks && ! is_enabled_project_settings
+}
+
 repair_legacy_hooks_command() {
     local quiet="${1:-}"
     local repaired=0
@@ -774,28 +811,15 @@ is_enabled() {
     [[ -f "$hooks_file" ]]
 }
 
-# Check if notifications are enabled globally
+# Check if notifications are enabled globally. Code-Notify installs
+# Claude hooks in settings.json, so a hooks.json next to it says nothing here.
 is_enabled_globally() {
-    # Check new settings.json format first
-    if has_current_global_claude_hooks "$GLOBAL_SETTINGS_FILE"; then
-        return 0
-    fi
-    # Fall back to legacy hooks.json
-    [[ -f "$GLOBAL_HOOKS_FILE" ]]
+    has_current_global_claude_hooks "$GLOBAL_SETTINGS_FILE"
 }
 
 # Check if notifications are enabled for current project
 is_enabled_project() {
-    local project_root=$(get_project_root 2>/dev/null || echo "$PWD")
-    local project_settings="$project_root/.claude/settings.json"
-    local project_hooks="$project_root/.claude/hooks.json"
-    
-    # Check new format first
-    if is_enabled_project_settings; then
-        return 0
-    fi
-    # Fall back to legacy format
-    [[ -f "$project_hooks" ]]
+    is_enabled_project_settings
 }
 
 # Create default hooks configuration
@@ -867,12 +891,7 @@ get_status_info() {
     # Global status
     if is_enabled_globally; then
         status_info="${status_info}${BELL} Global notifications: ${GREEN}ENABLED${RESET}\n"
-        # Check which config file is being used
-        if has_any_hooks "$GLOBAL_SETTINGS_FILE"; then
-            status_info="${status_info}   Config: $GLOBAL_SETTINGS_FILE (new format)\n"
-        else
-            status_info="${status_info}   Config: $GLOBAL_HOOKS_FILE (legacy)\n"
-        fi
+        status_info="${status_info}   Config: $GLOBAL_SETTINGS_FILE\n"
     else
         status_info="${status_info}${MUTE} Global notifications: ${DIM}DISABLED${RESET}\n"
     fi
@@ -885,12 +904,7 @@ get_status_info() {
     
     if is_enabled_project; then
         status_info="${status_info}${BELL} Project notifications: ${GREEN}ENABLED${RESET}\n"
-        # Check which format is being used
-        if is_enabled_project_settings; then
-            status_info="${status_info}   Config: $project_root/.claude/settings.json (new format)\n"
-        else
-            status_info="${status_info}   Config: $project_root/.claude/hooks.json (legacy)\n"
-        fi
+        status_info="${status_info}   Config: $project_root/.claude/settings.json\n"
     else
         status_info="${status_info}${MUTE} Project notifications: ${DIM}DISABLED${RESET}\n"
     fi
@@ -1206,7 +1220,8 @@ PYTHON
 # PreToolUse Hook for AskUserQuestion
 # ============================================
 
-# Register PreToolUse hook for AskUserQuestion when ask_user alert type is enabled
+# Match the PreToolUse hook for AskUserQuestion to the ask_user alert type:
+# register it when enabled, remove it when not
 register_ask_user_hook() {
     local file="$1"
     local pre_tool_cmd="$2"
@@ -1214,7 +1229,8 @@ register_ask_user_hook() {
     pre_tool_pattern="$(get_managed_claude_pre_tool_use_pattern)"
 
     if ! is_notify_type_enabled "ask_user"; then
-        return 0
+        unregister_ask_user_hook "$file" "$pre_tool_cmd"
+        return $?
     fi
 
     if has_jq; then
@@ -2062,7 +2078,7 @@ enable_hooks_in_settings() {
         "$(get_notify_script) " \
         " claude" || return 1
 
-    # Register PreToolUse hook for AskUserQuestion if ask_user alert type is enabled
+    # Match the AskUserQuestion PreToolUse hook to the ask_user alert type
     register_ask_user_hook "$GLOBAL_SETTINGS_FILE" "$(get_global_claude_pre_tool_use_command)"
 
     # Register UserPromptSubmit hook that clears the tmux window badge on engage
@@ -2178,7 +2194,7 @@ enable_project_hooks_in_settings() {
         "$(shell_quote "$(get_notify_script)") " \
         " claude $(shell_quote "$project_name")" || return 1
 
-    # Register PreToolUse hook for AskUserQuestion if ask_user alert type is enabled
+    # Match the AskUserQuestion PreToolUse hook to the ask_user alert type
     register_ask_user_hook "$project_settings" "$(get_project_claude_pre_tool_use_command "$project_name")"
 
     # Register UserPromptSubmit hook that clears the tmux window badge on engage
@@ -3954,6 +3970,14 @@ get_notify_matcher() {
     # Claude permission alerts use PermissionRequest instead of Notification.
     # The latter is UI-dispatched and is delayed while Ctrl+O verbose output is
     # open. Other agents still read the full type list directly where needed.
+    # Two preferences cover a second Claude notification type each:
+    # elicitation_dialog also covers an MCP server's request to open a URL,
+    # and auth_success also covers the sign-in whose credentials could not be
+    # saved, which Claude Code sends instead of auth_success.
+    # agent_needs_input is always present, and the notifier checks its
+    # preferences (ask_user or permission_prompt) when it arrives, so
+    # `cn alerts` applies to it without a reinstall. The two quota types are
+    # always on, like the StopFailure alert whose wait they end.
     local current result="" item
     current="$(get_notification_alert_types)"
     local -a _code_notify_types=()
@@ -3962,8 +3986,19 @@ get_notify_matcher() {
     for item in "${_code_notify_types[@]}"; do
         [[ "$item" != "permission_prompt" ]] || continue
         result="$(append_unique_notify_type "$result" "$item")"
+        case "$item" in
+            "elicitation_dialog")
+                result="$(append_unique_notify_type "$result" "elicitation_url_dialog")"
+                ;;
+            "auth_success")
+                result="$(append_unique_notify_type "$result" "auth_storage_failure")"
+                ;;
+        esac
     done
 
+    for item in agent_needs_input quota_auto_resume_stale quota_auto_resume_disabled; do
+        result="$(append_unique_notify_type "$result" "$item")"
+    done
     printf '%s\n' "$result"
 }
 

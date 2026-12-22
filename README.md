@@ -587,7 +587,14 @@ to stop and wait. A `rate_limit` failure pauses the tmux running indicator
 (the spinner stops instead of spinning forever) and badges the window ⏳ with
 a "Limit Reached" alert; the indicator comes back when the turn resumes or
 you submit the next prompt. Any other error class (server error, billing,
-etc.) is delivered as a regular 🧨 failure alert.
+etc.) is delivered as a regular 🧨 failure alert. The alert names these causes:
+authentication, organization access, an account on hold, billing, and cloud
+credentials.
+
+After a usage limit, Claude can also report that the limit has reset but it
+needs Enter to resume, or that it stopped retrying. Both alerts are always on.
+They use the ⏳ badge, but leave a running indicator or another badge alone. If
+`cn status` shows `REFRESH NEEDED`, run `cn on claude` to receive them.
 
 For Codex, it manages hooks like:
 
@@ -639,8 +646,8 @@ cn alerts persist add stop         # Keep completion notifications visible
 | -------------------- | ---------------------------------------------- |
 | `idle_prompt`        | AI is waiting for your input (default)         |
 | `permission_prompt`  | AI needs tool permission (Y/n)                 |
-| `auth_success`       | Authentication success                         |
-| `elicitation_dialog` | MCP tool input needed                          |
+| `auth_success`       | Authentication success, or a sign-in whose credentials could not be saved |
+| `elicitation_dialog` | MCP tool input needed, or an MCP server asks you to open a link |
 | `ask_user`           | Claude or Codex asks a question               |
 | `SubagentStart`      | Claude subagent started                        |
 | `SubagentStop`       | Claude subagent completed                      |
@@ -649,6 +656,8 @@ cn alerts persist add stop         # Keep completion notifications visible
 | `TaskCompleted`      | Claude agent-team task completed               |
 
 Alert-type matching applies to Claude Code `Notification` and `PermissionRequest` hooks, Codex approval and question hooks, Gemini CLI notification hooks, the Antigravity CLI `PreToolUse` hook, and opencode's permission/question events. For Antigravity, the `PreToolUse` hook is always installed (it doubles as a "still working" signal); `permission_prompt` gates the approval banner at runtime, so changes take effect without reinstalling. For Claude, `ask_user` registers a `PreToolUse` hook for `AskUserQuestion` immediately when Claude notifications are enabled. Claude Code agent/team events are separate hook events and are opt-in via `cn alerts add SubagentStop`, `cn alerts add TeammateIdle`, or `cn alerts add TaskCompleted`. Run `cn on codex` after changing `permission_prompt`. Changes to installed Codex question hooks and Antigravity alert settings take effect immediately.
+
+Claude also reports when an agent needs your input, for example a background session that waits for you. This alert is on while `ask_user` or `permission_prompt` is enabled, follows changes to them immediately, and leaves the tmux badge and running indicator alone. It stays on screen when one of those types is both enabled and persistent. If `cn status` shows `REFRESH NEEDED` for Claude Code, run `cn on claude`. If `cnp status` shows it for a project, run `cnp on` there.
 
 Agent-team and subagent workflows can be noisy if `permission_prompt` is enabled. If you only want idle pings for Claude/Gemini and completion alerts for Codex, run `cn alerts remove permission_prompt && cn on`. Codex exposes no native `idle_prompt` hook, and neither do Antigravity or opencode; inside tmux, the `idle_prompt` alert type instead gates the tmux-derived post-completion idle reminder for all three (see the feature list above). `permission_prompt` controls Codex approval/edit alerts through `PermissionRequest`.
 
@@ -664,8 +673,9 @@ When notifications are triggered, Code-Notify prepends an emoji icon to the term
 | `TaskCompleted` | - | `📗` | Agent-team task completed |
 | `notification` | `idle_prompt` | `🥱` | AI is idle, waiting for input |
 | `notification` | `permission_prompt` | `💬` | AI needs tool permission (Y/n) |
-| `notification` | `elicitation_dialog` | `💬` | MCP tool input needed |
-| `notification` | `auth_success` | `💬` | Authentication success |
+| `notification` | `elicitation_dialog` | `💬` | MCP tool input needed, or a link to open |
+| `notification` | `auth_success` | `💬` | Authentication success, or credentials not saved |
+| `notification` | `agent_needs_input` | none | A Claude agent needs your input (alert only) |
 | `notification` | other / fallback | `💬` | Generic input request / auth |
 | `PreToolUse` | `ask_user` | `🙋` | Claude or Codex asks a blocking question |
 | `SubagentStart` | - | `🍃` | Subagent started |
@@ -673,6 +683,8 @@ When notifications are triggered, Code-Notify prepends an emoji icon to the term
 | `TeammateIdle` | - | `💤` | Teammate is waiting for input |
 | `TaskCreated` | - | `📙` | Agent-team task was created |
 | `StopFailure` | `rate_limit` | `⏳` | Usage / session limit reached mid-task |
+| `notification` | `quota_auto_resume_stale` | `⏳` | Usage limit reset; press Enter to resume |
+| `notification` | `quota_auto_resume_disabled` | `⏳` | Claude stopped retrying after a usage limit |
 | `error` / `failed` | - | `🧨` | Task or tool execution failed |
 | `test` | - | `🧪` | Test notification |
 | other events | - | `📢` | General status update / fallback |

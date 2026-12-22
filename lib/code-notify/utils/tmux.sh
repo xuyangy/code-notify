@@ -463,12 +463,16 @@ tmux_badge_set() {
 # earlier race and consumed no hint. Re-taking the same per-window lock makes
 # the final check and badge application atomic with prompt submission: either
 # completion lands first and the prompt replaces it, or the fresh running
-# marker lands first and completion leaves it alone.
+# marker lands first and completion leaves it alone. With "unclaimed" as the
+# fifth argument, a window with a badge or a parked pause is left alone as
+# well: badging it would hand its agent-exit tracking to the caller, whose exit
+# would then clear a pause that belongs to another pane.
 tmux_badge_set_unless_running() {
     local icon="$1"
     local clear_mode="${2:-glance}"
     local target="${3:-}"
     local visible_action="${4:-skip}"
+    local only="${5:-}"
     [[ -n "$icon" ]] || return 1
     tmux_badge_enabled || return 1
     tmux_badge_resolve_target "$target" || return 1
@@ -480,6 +484,11 @@ tmux_badge_set_unless_running() {
     since=$(tmux show-options -wqv -t "$window_id" @code_notify_running 2>/dev/null)
     now=$(date +%s)
     if [[ "$since" =~ ^[0-9]+$ ]] && (( now - since < TMUX_RUNNING_TTL )); then
+        tmux_running_transition_lock_release "$transition_lock" "$transition_token"
+        return 0
+    fi
+    if [[ "$only" == "unclaimed" ]] && [[ "$(tmux display-message -p -t "$window_id" \
+        '#{@code_notify_resume_pending}|#{@code_notify_orig_name}' 2>/dev/null)" != "|" ]]; then
         tmux_running_transition_lock_release "$transition_lock" "$transition_token"
         return 0
     fi

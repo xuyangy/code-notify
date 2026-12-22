@@ -5,7 +5,8 @@
 # without it the tmux running indicator keeps spinning. Covers the managed
 # hook round-trip (enable installs it, disable removes it, user hooks survive)
 # and the notifier's classification: rate_limit gets the ⏳ Limit Reached
-# treatment, every other error class folds into the 🧨 error path.
+# treatment, every other error class folds into the 🧨 error path, with fixed
+# wording for the classes that name a cause.
 
 set -euo pipefail
 
@@ -126,6 +127,26 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     run_notifier_case "details-mention-rate-limit" \
         '{"hook_event_name":"StopFailure","error":"server_error","error_details":"upstream said rate_limit"}' \
         "Error" "Limit Reached"
+
+    for banner in short long; do
+        export CODE_NOTIFY_BANNER_WORDING="$banner"
+        while IFS='|' read -r class want; do
+            run_notifier_case "$class, $banner" \
+                "{\"hook_event_name\":\"StopFailure\",\"error\":\"$class\",\"error_details\":\"s3cret\",\"last_assistant_message\":\"s3cret\"}" \
+                "$want" "s3cret"
+        done <<'CLASSES'
+authentication_failed|could not authenticate
+oauth_org_not_allowed|organization does not allow this
+account_on_hold|account is on hold
+billing_error|billing
+cloud_credential_error|could not load your cloud credentials
+CLASSES
+        # A class nobody mapped keeps the general wording.
+        run_notifier_case "unknown class, $banner" \
+            '{"hook_event_name":"StopFailure","error":"Billing_error"}' \
+            "Error" "billing"
+    done
+    unset CODE_NOTIFY_BANNER_WORDING
 else
     echo "SKIP: notifier classification cases are macOS-specific"
 fi

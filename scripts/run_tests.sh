@@ -298,6 +298,27 @@ else
     test_fail "notification dedupe failed"
 fi
 
+test_start "Claude notification types"
+if run_test_script tests/test-claude-notification-types.sh; then
+    test_pass
+else
+    test_fail "Claude notification types failed"
+fi
+
+test_start "Claude agent input alerts"
+if run_test_script tests/test-claude-agent-input.sh; then
+    test_pass
+else
+    test_fail "Claude agent input alerts failed"
+fi
+
+test_start "Claude quota resume alerts"
+if run_test_script tests/test-claude-quota-resume.sh; then
+    test_pass
+else
+    test_fail "Claude quota resume alerts failed"
+fi
+
 # Test 14: Codex payloads are parsed into notifications correctly
 test_start "codex payload parsing"
 if run_test_script tests/test-codex-notify.sh; then

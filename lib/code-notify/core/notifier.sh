@@ -1875,9 +1875,118 @@ get_notification_subtype() {
     printf '%s\n' "notification"
 }
 
+# Read a Claude hook's event name and notification type in one interpreter
+# spawn. Both are identifiers, so anything else reads as missing. The output
+# separator is not IFS whitespace, so an empty first field survives `read`.
+get_claude_hook_kind_fields() {
+    local json="$1"
+
+    if has_jq; then
+        printf '%s' "$json" | jq -r '
+            def ident: if type == "string" and test("^[A-Za-z0-9_-]{1,64}$") then . else "" end;
+            ((.hook_event_name | ident) + "\u001f" + (.notification_type | ident))
+        ' 2>/dev/null
+        return 0
+    fi
+
+    if has_python3; then
+        printf '%s' "$json" | python3 -I -S -c '
+import json, re, sys
+def ident(value):
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+        return value
+    return ""
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+print(ident(data.get("hook_event_name")) + "\x1f" + ident(data.get("notification_type")), end="")
+' 2>/dev/null
+        return 0
+    fi
+
+    # Without a JSON parser a nested object cannot be told from the top
+    # level, so the approval event wins wherever it appears: an approval
+    # whose tool input names another event must stay an approval. Otherwise
+    # the first occurrence of each field is taken.
+    local event="" ntype="" pattern
+    pattern='"hook_event_name"[[:space:]]*:[[:space:]]*"PermissionRequest"'
+    if [[ "$json" =~ $pattern ]]; then
+        printf '%s\037' "PermissionRequest"
+        return 0
+    fi
+    pattern='"hook_event_name"[[:space:]]*:[[:space:]]*"([A-Za-z0-9_-]{1,64})"'
+    if [[ "$json" =~ $pattern ]]; then
+        event="${BASH_REMATCH[1]}"
+    fi
+    pattern='"notification_type"[[:space:]]*:[[:space:]]*"([A-Za-z0-9_-]{1,64})"'
+    if [[ "$json" =~ $pattern ]]; then
+        ntype="${BASH_REMATCH[1]}"
+    fi
+    printf '%s\037%s' "$event" "$ntype"
+}
+
+# Claude hook payloads name their event, and Notification payloads name their
+# type, so those fields alone decide the subtype. Message text, cwd and tool
+# input never do. elicitation_url_dialog is returned as is; the caller folds
+# it into elicitation_dialog after noting it. A payload of another event, or
+# one without a notification type, keeps the shared classifier.
+get_claude_notification_subtype() {
+    local fields event="" ntype=""
+    fields=$(get_claude_hook_kind_fields "$HOOK_DATA")
+    IFS=$'\037' read -r event ntype <<< "$fields"
+
+    if [[ "$event" == "PermissionRequest" ]]; then
+        printf '%s\n' "permission_prompt"
+        return 0
+    fi
+    if [[ -z "$ntype" ]] || { [[ -n "$event" ]] && [[ "$event" != "Notification" ]]; }; then
+        get_notification_subtype
+        return 0
+    fi
+
+    case "$ntype" in
+        "permission_prompt"|"idle_prompt"|"auth_success"|"auth_storage_failure"|"elicitation_dialog"|"elicitation_url_dialog"|"agent_needs_input"|"quota_auto_resume_stale"|"quota_auto_resume_disabled")
+            printf '%s\n' "$ntype"
+            ;;
+        *)
+            # An unknown type still never demotes an approval.
+            case "$(printf '%s' "$ntype" | tr '[:upper:]' '[:lower:]')" in
+                *"permission"*|*"approval"*|*"approve"*)
+                    printf '%s\n' "permission_prompt"
+                    ;;
+                *)
+                    printf '%s\n' "notification"
+                    ;;
+            esac
+            ;;
+    esac
+}
+
+# Claude's agent_needs_input has no alert type of its own: it is on while
+# ask_user or permission_prompt is, and sticky while one of those is both
+# enabled and persistent. Sets CLAUDE_AGENT_INPUT_PERSIST; fails when off.
+CLAUDE_AGENT_INPUT_PERSIST=0
+claude_agent_input_enabled() {
+    local types_file="$HOME/.claude/notifications/notify-types"
+    local types="" persisted type
+    [[ -f "$types_file" ]] && types="|$(cat "$types_file" 2>/dev/null)|"
+    [[ "$types" == *"|ask_user|"* ]] || [[ "$types" == *"|permission_prompt|"* ]] || return 1
+
+    persisted="|$(persist_get_types)|"
+    for type in ask_user permission_prompt; do
+        if [[ "$types" == *"|$type|"* ]] && [[ "$persisted" == *"|$type|"* ]]; then
+            CLAUDE_AGENT_INPUT_PERSIST=1
+        fi
+    done
+    return 0
+}
+
 should_rate_limit_notification_subtype() {
     case "$1" in
-        "permission_prompt"|"elicitation_dialog")
+        "permission_prompt"|"elicitation_dialog"|"agent_needs_input")
             return 1
             ;;
     esac
@@ -2164,9 +2273,38 @@ if [[ "$HOOK_TYPE" == "notification" ]]; then
     elif [[ "$TOOL_NAME" == "codex" && "$HOOK_DATA" == *'"PermissionRequest"'* ]] &&
         CODEX_APPROVAL_KIND=$(printf '%s' "$HOOK_DATA" | get_codex_approval_kind); then
         NOTIFICATION_SUBTYPE="permission_prompt"
+    elif [[ "$TOOL_NAME" == "claude" ]]; then
+        NOTIFICATION_SUBTYPE=$(get_claude_notification_subtype)
     else
         NOTIFICATION_SUBTYPE=$(get_notification_subtype)
     fi
+fi
+
+# The hook for agent_needs_input is always installed, so its preference is
+# enforced here, before anything below changes state.
+if [[ "$NOTIFICATION_SUBTYPE" == "agent_needs_input" ]]; then
+    claude_agent_input_enabled || exit 0
+fi
+
+# Claude's automatic resume after a usage limit now needs the user: stale means
+# the limit reset but Enter must be pressed, disabled means Claude stopped
+# retrying. Both use the delivery of the limit alert (StopFailure rate_limit)
+# with their own wording, and change no running state (see below).
+QUOTA_RESUME=""
+case "$NOTIFICATION_SUBTYPE" in
+    "quota_auto_resume_stale"|"quota_auto_resume_disabled")
+        QUOTA_RESUME="${NOTIFICATION_SUBTYPE#quota_auto_resume_}"
+        HOOK_TYPE="StopFailure"
+        NOTIFICATION_SUBTYPE=""
+        ;;
+esac
+
+# An MCP server's request to open a URL is an elicitation dialog in every
+# respect but its wording: same preference, throttle, persistence and watch.
+ELICITATION_URL=0
+if [[ "$NOTIFICATION_SUBTYPE" == "elicitation_url_dialog" ]]; then
+    ELICITATION_URL=1
+    NOTIFICATION_SUBTYPE="elicitation_dialog"
 fi
 
 # opencode's plugin is one file that reports every event, so there is no
@@ -2192,7 +2330,7 @@ fi
 # field decides: a raw-substring fallback would misclassify failures whose
 # error_details or last_assistant_message merely mention "rate_limit".
 STOP_FAILURE_ERROR_TYPE=""
-if [[ "$HOOK_TYPE" == "StopFailure" ]]; then
+if [[ "$HOOK_TYPE" == "StopFailure" ]] && [[ -z "$QUOTA_RESUME" ]]; then
     STOP_FAILURE_ERROR_TYPE=$(json_extract_string "$HOOK_DATA" "error")
     if [[ "$STOP_FAILURE_ERROR_TYPE" != "rate_limit" ]]; then
         HOOK_TYPE="error"
@@ -2284,7 +2422,13 @@ get_persist_key() {
             printf '%s\n' "stop"
             ;;
         "notification")
-            printf '%s\n' "$NOTIFICATION_SUBTYPE"
+            # A sign-in whose credentials could not be saved is persisted
+            # like the success it replaces.
+            if [[ "$NOTIFICATION_SUBTYPE" == "auth_storage_failure" ]]; then
+                printf '%s\n' "auth_success"
+            else
+                printf '%s\n' "$NOTIFICATION_SUBTYPE"
+            fi
             ;;
         "PreToolUse")
             printf '%s\n' "ask_user"
@@ -2301,7 +2445,9 @@ get_persist_key() {
 # Persistent ("sticky") delivery: classified once, used by the per-platform
 # senders to keep the alert visible until dismissed or until persist-timeout.
 PERSIST_ACTIVE=0
-if persist_is_type_enabled "$(get_persist_key)"; then
+if [[ "$NOTIFICATION_SUBTYPE" == "agent_needs_input" ]]; then
+    PERSIST_ACTIVE="$CLAUDE_AGENT_INPUT_PERSIST"
+elif persist_is_type_enabled "$(get_persist_key)"; then
     PERSIST_ACTIVE=1
 fi
 
@@ -2321,17 +2467,22 @@ case "$HOOK_TYPE" in
         TMUX_BADGE_RUNNING_GUARD=1
         ;;
     "notification")
-        # Notifications represent a pause except auth_success, which reports a
-        # completed authentication flow rather than a question the user must
-        # answer. Preserve the pause so a subsequent tool lifecycle hook can
+        # Notifications represent a pause except the authentication results,
+        # which report a finished sign-in flow rather than a question the user
+        # must answer. Preserve the pause so a subsequent tool lifecycle hook can
         # put the running indicator back immediately after the user responds.
         # Only answerable mid-turn dialogs watch pane activity for the answer
         # itself: an idle reminder means no turn is running, so activity after
         # it (clicking the toast, typing the next prompt) must not light the
         # spinner — UserPromptSubmit is its real resume signal.
         case "$NOTIFICATION_SUBTYPE" in
-            "auth_success")
+            "auth_success"|"auth_storage_failure")
                 tmux_running_stop 2>/dev/null || true
+                ;;
+            "agent_needs_input")
+                # The waiting agent can be another session than the one in
+                # this pane, so this window's run and any open question stay
+                # as they are.
                 ;;
             "permission_prompt"|"elicitation_dialog")
                 tmux_running_pause_for_input watch 2>/dev/null || true
@@ -2347,7 +2498,7 @@ case "$HOOK_TYPE" in
                 tmux_running_pause_for_input 2>/dev/null || true
                 ;;
         esac
-        # Every subtype above took the indicator down, and each releases the
+        # Every pausing subtype took the indicator down, and each releases the
         # transition lock before this run reaches its badge — so the same
         # queued-successor race the terminal events guard against applies here
         # (see TMUX_BADGE_RUNNING_GUARD below). Mid-run events reach this file
@@ -2369,7 +2520,9 @@ case "$HOOK_TYPE" in
         # user's next prompt) re-lights the running indicator via the
         # resume-pending marker. No pane watch — repaints of the limit dialog
         # or its countdown must not be mistaken for the turn resuming.
-        tmux_running_pause_for_input 2>/dev/null || true
+        # The quota follow-ups do not pause: the limit already did, and a run
+        # that is live by now is a later one they do not own.
+        [[ -n "$QUOTA_RESUME" ]] || tmux_running_pause_for_input 2>/dev/null || true
         TMUX_BADGE_RUNNING_GUARD=1
         ;;
     "stop"|"error"|"failed")
@@ -2697,16 +2850,39 @@ case "$HOOK_TYPE" in
                 fi
                 ;;
             "elicitation_dialog")
+                if [[ "$ELICITATION_URL" == "1" ]]; then
+                    # Fixed wording: the payload's URL and message are the
+                    # server's text and never reach the alert.
+                    set_event_messages \
+                        "$TOOL_DISPLAY needs you to open a link" \
+                        "$TOOL_DISPLAY has a link for you to open" \
+                        "An MCP server in $TOOL_DISPLAY asks you to open a link" \
+                        -- \
+                        "Attention! An MCP server in $TOOL_DISPLAY asks you to open a link" \
+                        "Hey! $TOOL_DISPLAY is waiting for you to open a link" \
+                        "Quick check! $TOOL_DISPLAY needs you to open a link to continue"
+                else
+                    set_event_messages \
+                        "$TOOL_DISPLAY needs MCP tool input" \
+                        "$TOOL_DISPLAY is waiting for MCP input" \
+                        "$TOOL_DISPLAY needs a tool response" \
+                        "$TOOL_DISPLAY has an MCP prompt" \
+                        -- \
+                        "Attention! $TOOL_DISPLAY needs MCP tool input to continue" \
+                        "Hey! An MCP tool in $TOOL_DISPLAY is waiting for your input" \
+                        "Quick response needed! $TOOL_DISPLAY has an MCP prompt for you" \
+                        "$TOOL_DISPLAY needs a tool response to proceed"
+                fi
+                ;;
+            "agent_needs_input")
+                # Alert only: the window's badge may belong to another wait.
+                # The wording is fixed because the payload can carry a session
+                # label or message text.
+                BADGE_ICON=""
                 set_event_messages \
-                    "$TOOL_DISPLAY needs MCP tool input" \
-                    "$TOOL_DISPLAY is waiting for MCP input" \
-                    "$TOOL_DISPLAY needs a tool response" \
-                    "$TOOL_DISPLAY has an MCP prompt" \
+                    "$TOOL_DISPLAY needs your input" \
                     -- \
-                    "Attention! $TOOL_DISPLAY needs MCP tool input to continue" \
-                    "Hey! An MCP tool in $TOOL_DISPLAY is waiting for your input" \
-                    "Quick response needed! $TOOL_DISPLAY has an MCP prompt for you" \
-                    "$TOOL_DISPLAY needs a tool response to proceed"
+                    "Attention! $TOOL_DISPLAY needs your input"
                 ;;
             "auth_success")
                 SUBTITLE="Authentication"
@@ -2715,6 +2891,15 @@ case "$HOOK_TYPE" in
                     "$TOOL_DISPLAY signed in successfully" \
                     "$TOOL_DISPLAY authentication is complete" \
                     "$TOOL_DISPLAY is authenticated")
+                ;;
+            "auth_storage_failure")
+                SUBTITLE="Authentication"
+                set_event_messages \
+                    "$TOOL_DISPLAY signed in, but could not save credentials" \
+                    "$TOOL_DISPLAY sign-in worked, but credentials were not saved" \
+                    -- \
+                    "Heads up! $TOOL_DISPLAY signed in, but could not save your credentials" \
+                    "$TOOL_DISPLAY sign-in succeeded, but the credentials could not be saved"
                 ;;
             *)
                 set_event_messages \
@@ -2799,17 +2984,35 @@ case "$HOOK_TYPE" in
         # normalized to "error" above): the session/usage limit ended the turn.
         TITLE="$TOOL_DISPLAY ⏳"
         BADGE_ICON="⏳"
-        SUBTITLE="Limit Reached"
-        set_event_messages \
-            "$TOOL_DISPLAY hit the usage limit" \
-            "$TOOL_DISPLAY reached the session limit" \
-            "$TOOL_DISPLAY is paused at the usage limit" \
-            "$TOOL_DISPLAY stopped at the usage limit" \
-            -- \
-            "Whoopsie! $TOOL_DISPLAY hit the usage limit and is waiting for it to reset" \
-            "Uh-oh! $TOOL_DISPLAY reached the session limit, so the task is paused until it resets" \
-            "Oh no! $TOOL_DISPLAY stopped mid-task until your usage resets" \
-            "Oops! $TOOL_DISPLAY is waiting out the usage limit before it can continue"
+        case "$QUOTA_RESUME" in
+            "stale")
+                SUBTITLE="Usage Limit Reset"
+                set_event_messages \
+                    "Press Enter to resume $TOOL_DISPLAY" \
+                    -- \
+                    "The usage limit has reset. Press Enter to resume $TOOL_DISPLAY"
+                ;;
+            "disabled")
+                SUBTITLE="Automatic Resume Ended"
+                set_event_messages \
+                    "$TOOL_DISPLAY stopped retrying. Continue manually when ready" \
+                    -- \
+                    "Heads up! $TOOL_DISPLAY stopped retrying after the usage limit. Continue manually when ready"
+                ;;
+            *)
+                SUBTITLE="Limit Reached"
+                set_event_messages \
+                    "$TOOL_DISPLAY hit the usage limit" \
+                    "$TOOL_DISPLAY reached the session limit" \
+                    "$TOOL_DISPLAY is paused at the usage limit" \
+                    "$TOOL_DISPLAY stopped at the usage limit" \
+                    -- \
+                    "Whoopsie! $TOOL_DISPLAY hit the usage limit and is waiting for it to reset" \
+                    "Uh-oh! $TOOL_DISPLAY reached the session limit, so the task is paused until it resets" \
+                    "Oh no! $TOOL_DISPLAY stopped mid-task until your usage resets" \
+                    "Oops! $TOOL_DISPLAY is waiting out the usage limit before it can continue"
+                ;;
+        esac
         SOUND="Basso"
         ;;
     "error"|"failed")
@@ -2831,6 +3034,40 @@ case "$HOOK_TYPE" in
             "Snag detected! $TOOL_DISPLAY reported a failure" \
             "Hold up! An error occurred while $TOOL_DISPLAY was working" \
             "Trouble ahead! Please check the error $TOOL_DISPLAY just hit"
+        # Some error classes name a cause to act on, so the alert says which.
+        # Fixed wording: the payload's own error text never reaches the alert.
+        case "$STOP_FAILURE_ERROR_TYPE" in
+            "authentication_failed")
+                set_event_messages \
+                    "$TOOL_DISPLAY could not authenticate. Check your login or token" \
+                    -- \
+                    "Heads up! $TOOL_DISPLAY stopped because it could not authenticate. Sign in again or refresh the credentials you configured"
+                ;;
+            "oauth_org_not_allowed")
+                set_event_messages \
+                    "Your organization does not allow this $TOOL_DISPLAY sign-in. Ask your admin" \
+                    -- \
+                    "Heads up! $TOOL_DISPLAY stopped because your organization does not allow this sign-in. Ask your admin about access"
+                ;;
+            "account_on_hold")
+                set_event_messages \
+                    "$TOOL_DISPLAY stopped: your account is on hold" \
+                    -- \
+                    "Heads up! $TOOL_DISPLAY stopped because your account is on hold. Please check your account"
+                ;;
+            "billing_error")
+                set_event_messages \
+                    "$TOOL_DISPLAY stopped: check your billing" \
+                    -- \
+                    "Heads up! $TOOL_DISPLAY stopped because of a billing problem. Please check your plan or credits"
+                ;;
+            "cloud_credential_error")
+                set_event_messages \
+                    "$TOOL_DISPLAY could not load your cloud credentials" \
+                    -- \
+                    "Heads up! $TOOL_DISPLAY stopped because it could not load your cloud credentials. Please refresh them"
+                ;;
+        esac
         SOUND="Basso"
         ;;
     "test")
@@ -3006,11 +3243,15 @@ get_terminal_bundle_id() {
     click_through_resolve_activation_bundle_id
 }
 
-# An asynchronous question can still be open when the same project sends
-# its next question or completion. Give each one its own notification group.
+# An asynchronous question, an agent's input request or a quota resume can still
+# be open when the same project sends its next alert. Give each one its own group.
 MACOS_NOTIFICATION_GROUP="code-notify-$TOOL_NAME-$PROJECT_NAME"
 if [[ "$CODEX_QUESTION_KIND" == "async" ]]; then
     MACOS_NOTIFICATION_GROUP+="-question-$$"
+elif [[ "$NOTIFICATION_SUBTYPE" == "agent_needs_input" ]]; then
+    MACOS_NOTIFICATION_GROUP+="-agent-input-$$"
+elif [[ -n "$QUOTA_RESUME" ]]; then
+    MACOS_NOTIFICATION_GROUP+="-quota-resume-$$"
 fi
 
 # Persistent alert via alerter (https://github.com/vjeantet/alerter).
@@ -3307,8 +3548,11 @@ if [[ -n "$BADGE_ICON" ]] && [[ "${TMUX_RUNNING_STOP_PRESERVED:-0}" != "1" ]]; t
     # queued prompt can have re-lit the window in between — and this badge must
     # not land on top of the successor turn's live indicator.
     if [[ "${TMUX_BADGE_RUNNING_GUARD:-0}" == "1" ]]; then
+        # A quota follow-up can arrive after a later turn asked something, so
+        # it badges only a window with no badge and no parked pause.
         tmux_badge_set_unless_running \
-            "$BADGE_ICON" "$BADGE_CLEAR_MODE" "" "$BADGE_VISIBLE_ACTION" 2>/dev/null || true
+            "$BADGE_ICON" "$BADGE_CLEAR_MODE" "" "$BADGE_VISIBLE_ACTION" \
+            "${QUOTA_RESUME:+unclaimed}" 2>/dev/null || true
     else
         tmux_badge_set \
             "$BADGE_ICON" "$BADGE_CLEAR_MODE" "" "$BADGE_VISIBLE_ACTION" 2>/dev/null || true

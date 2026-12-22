@@ -678,6 +678,18 @@ show_status() {
         elif is_tool_enabled "claude"; then
             echo "  ${CHECK_MARK} Claude Code: ${GREEN}ENABLED${RESET}"
             echo "     Config: $GLOBAL_SETTINGS_FILE"
+            if is_notify_type_enabled "ask_user" || is_notify_type_enabled "permission_prompt"; then
+                echo "     Agent input alerts: ENABLED"
+            else
+                echo "     Agent input alerts: disabled (run 'cn alerts add ask_user')"
+            fi
+            echo "     Usage limit alerts: ENABLED (always on, also when the resume needs you)"
+        elif has_any_managed_claude_hooks "$GLOBAL_SETTINGS_FILE"; then
+            # Installed but not current: the hooks still fire.
+            echo "  ${WARNING} Claude Code: ${YELLOW}REFRESH NEEDED${RESET}"
+            echo "     Config: $GLOBAL_SETTINGS_FILE"
+            echo "     Installed hooks do not match this version or your alert types"
+            echo "     Run: ${CYAN}cn on claude${RESET}"
         else
             echo "  ${MUTE} Claude Code: ${DIM}DISABLED${RESET}"
         fi
@@ -1959,7 +1971,7 @@ show_alerts_status() {
     local current=$(get_notify_types)
 
     echo "  Current configuration:"
-    echo "  Matcher: ${CYAN}$current${RESET}"
+    echo "  Alert types: ${CYAN}$current${RESET}"
     echo ""
 
     echo "  Notification alerts:"
@@ -1978,13 +1990,13 @@ show_alerts_status() {
     fi
 
     if is_notify_type_enabled "auth_success"; then
-        echo "    ${CHECK_MARK} ${GREEN}auth_success${RESET} - Authentication success"
+        echo "    ${CHECK_MARK} ${GREEN}auth_success${RESET} - Authentication success or credentials not saved"
     else
         echo "    ${MUTE} ${DIM}auth_success${RESET}"
     fi
 
     if is_notify_type_enabled "elicitation_dialog"; then
-        echo "    ${CHECK_MARK} ${GREEN}elicitation_dialog${RESET} - MCP tool input needed"
+        echo "    ${CHECK_MARK} ${GREEN}elicitation_dialog${RESET} - MCP tool input or a link to open"
     else
         echo "    ${MUTE} ${DIM}elicitation_dialog${RESET}"
     fi
@@ -1994,6 +2006,14 @@ show_alerts_status() {
     else
         echo "    ${MUTE} ${DIM}ask_user${RESET}"
     fi
+
+    if is_notify_type_enabled "ask_user" || is_notify_type_enabled "permission_prompt"; then
+        echo "    ${CHECK_MARK} Claude agent input requests - on with ask_user or permission_prompt"
+    else
+        echo "    ${MUTE} ${DIM}Claude agent input requests - on with ask_user or permission_prompt${RESET}"
+    fi
+
+    echo "    ${CHECK_MARK} Claude usage limit - always on: reached, press Enter to resume, automatic resume ended"
 
     echo ""
     echo "  Claude agent/team hook events:"
@@ -2050,8 +2070,8 @@ show_available_alert_types() {
     echo "Available notification types:"
     echo "  ${CYAN}idle_prompt${RESET}        - Claude/Gemini idle prompt; tmux-only Codex/Antigravity/opencode idle reminder"
     echo "  ${CYAN}permission_prompt${RESET}  - AI needs tool permission (can be noisy)"
-    echo "  ${CYAN}auth_success${RESET}       - Authentication success"
-    echo "  ${CYAN}elicitation_dialog${RESET} - MCP tool input needed"
+    echo "  ${CYAN}auth_success${RESET}       - Authentication success or credentials not saved"
+    echo "  ${CYAN}elicitation_dialog${RESET} - MCP tool input or a link to open"
     echo "  ${CYAN}ask_user${RESET}           - Claude or Codex asks a question"
     echo ""
     echo "Claude agent/team hook events:"
@@ -2062,6 +2082,14 @@ show_available_alert_types() {
     echo "  ${CYAN}TaskCompleted${RESET}      - An agent-team task completed"
     echo ""
     echo "Aliases like ${CYAN}subagent_stop${RESET}, ${CYAN}teammate-idle${RESET}, and ${CYAN}task_completed${RESET} are accepted."
+}
+
+# Apply the ask_user preference to an installed Claude at once, also when its
+# other hooks need a refresh. Installs nothing while Claude is off.
+apply_ask_user_to_claude() {
+    if has_any_managed_claude_hooks "$GLOBAL_SETTINGS_FILE"; then
+        register_ask_user_hook "$GLOBAL_SETTINGS_FILE" "$(get_global_claude_pre_tool_use_command)"
+    fi
 }
 
 # Add an alert type
@@ -2088,10 +2116,7 @@ add_alert_type() {
 
     add_notify_type "$type"
 
-    # For ask_user: register PreToolUse hook immediately
-    if [[ "$type" == "ask_user" ]] && is_tool_enabled "claude"; then
-        register_ask_user_hook "$GLOBAL_SETTINGS_FILE" "$(get_global_claude_pre_tool_use_command)"
-    fi
+    [[ "$type" != "ask_user" ]] || apply_ask_user_to_claude
 
     success "Added: $type"
     if [[ "$type" != "ask_user" ]]; then
@@ -2122,10 +2147,7 @@ remove_alert_type() {
 
     remove_notify_type "$type"
 
-    # For ask_user: unregister PreToolUse hook immediately
-    if [[ "$type" == "ask_user" ]] && is_tool_enabled "claude"; then
-        unregister_ask_user_hook "$GLOBAL_SETTINGS_FILE" "$(get_global_claude_pre_tool_use_command)"
-    fi
+    [[ "$type" != "ask_user" ]] || apply_ask_user_to_claude
 
     success "Removed: $type"
     if [[ "$type" != "ask_user" ]]; then
@@ -2137,6 +2159,7 @@ remove_alert_type() {
 # Reset alert types to default
 reset_alert_types() {
     reset_notify_types
+    apply_ask_user_to_claude
     success "Reset to default: idle_prompt"
     echo ""
     info "Run ${CYAN}cn on${RESET} to apply changes"

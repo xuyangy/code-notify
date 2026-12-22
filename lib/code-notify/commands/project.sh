@@ -115,20 +115,15 @@ enable_notifications_project() {
     local project_name=$(get_project_name)
     local project_hooks_dir="$project_root/.claude"
     local project_settings_file="$project_hooks_dir/settings.json"
-    local project_hooks_file="$project_hooks_dir/hooks.json"  # Legacy
     
     header "${ROCKET} Enabling Notifications for Project: $project_name"
     echo ""
     info "Project location: $project_root"
     
-    # Check if already enabled (either format)
-    if is_enabled_project_settings || [[ -f "$project_hooks_file" ]]; then
+    # Check if already enabled
+    if is_enabled_project; then
         warning "Project notifications are already enabled"
-        if [[ -f "$project_settings_file" ]]; then
-            info "Config: $project_settings_file (new format)"
-        else
-            info "Config: $project_hooks_file (legacy)"
-        fi
+        info "Config: $project_settings_file"
         return 0
     fi
     
@@ -219,6 +214,9 @@ disable_notifications_project() {
         else
             status_enabled "Global notifications are ENABLED"
         fi
+    elif claude_global_hooks_are_outdated; then
+        info "This project will now use global notification settings"
+        info "Global hooks need a refresh. Run: ${CYAN}cn on claude${RESET}"
     else
         info "No notifications will be sent for this project"
         status_disabled "Global notifications are DISABLED"
@@ -230,7 +228,6 @@ show_project_status() {
     local project_name=$(get_project_name)
     local project_root=$(get_project_root)
     local project_settings_file="$project_root/.claude/settings.json"
-    local project_hooks_file="$project_root/.claude/hooks.json"
     
     header "${FOLDER} Project Notification Status"
     echo ""
@@ -241,11 +238,13 @@ show_project_status() {
     # Check project status
     if is_enabled_project; then
         status_enabled "Project notifications: ENABLED"
-        if is_enabled_project_settings; then
-            info "Config: $project_settings_file"
-        else
-            info "Config: $project_hooks_file (legacy)"
-        fi
+        info "Config: $project_settings_file"
+        echo ""
+        dim "Project settings override global settings, including the global mute file"
+    elif claude_project_hooks_are_outdated; then
+        warning "Project notifications: REFRESH NEEDED"
+        info "Config: $project_settings_file"
+        info "Installed hooks do not match this version or your alert types. Run: ${CYAN}cnp on${RESET}"
         echo ""
         dim "Project settings override global settings, including the global mute file"
     else
@@ -259,6 +258,8 @@ show_project_status() {
             else
                 status_enabled "Global notifications: ENABLED"
             fi
+        elif claude_global_hooks_are_outdated; then
+            info "Global hooks need a refresh. Run: ${CYAN}cn on claude${RESET}"
         else
             info "No notifications configured for this project"
             status_disabled "Global notifications: DISABLED"

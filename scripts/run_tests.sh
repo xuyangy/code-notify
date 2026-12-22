@@ -549,6 +549,13 @@ else
     test_fail "windows Claude hook preservation failed"
 fi
 
+test_start "windows Claude notification types"
+if run_test_script tests/test-windows-claude-notification-types.sh; then
+    test_pass
+else
+    test_fail "windows Claude notification types failed"
+fi
+
 # Windows wording command writes the state files the Windows notifier reads
 test_start "windows wording styles"
 if run_test_script tests/test-windows-wording.sh; then

@@ -1098,9 +1098,7 @@ function Get-ManagedCodexHookPattern {
 # Mirror of the bash is_notify_type_enabled: the alert types live in the
 # pipe-delimited notify-types file and default to idle_prompt when absent, so
 # permission_prompt is off unless the user explicitly enabled it.
-function Test-NotifyTypeEnabled {
-    param([string]$Type)
-
+function Get-NotifyTypes {
     $current = "idle_prompt"
     if (Test-Path $script:NotifyTypesFile) {
         $raw = (Get-Content $script:NotifyTypesFile -Raw -ErrorAction SilentlyContinue)
@@ -1109,13 +1107,32 @@ function Test-NotifyTypeEnabled {
         }
     }
 
-    foreach ($item in ($current -split '\|')) {
-        if ($item.Trim() -eq $Type) {
-            return $true
+    return @($current -split '\|' | ForEach-Object { $_.Trim() })
+}
+
+function Test-NotifyTypeEnabled {
+    param([string]$Type)
+
+    return (@(Get-NotifyTypes) -contains $Type)
+}
+
+# Mirror of the bash get_notify_matcher: the Notification types to subscribe.
+# permission_prompt is not one of them, because PermissionRequest covers it.
+# The last three are always present: the notifier checks the preferences of
+# agent_needs_input when it arrives, and the quota alerts are always on. So
+# the matcher is never empty, which would subscribe every type.
+function Get-ClaudeNotificationMatcher {
+    $enabled = @(Get-NotifyTypes)
+    $types = @()
+    foreach ($type in $enabled) {
+        switch ($type) {
+            "idle_prompt" { $types += "idle_prompt" }
+            "auth_success" { $types += @("auth_success", "auth_storage_failure") }
+            "elicitation_dialog" { $types += @("elicitation_dialog", "elicitation_url_dialog") }
         }
     }
-
-    return $false
+    $types += @("agent_needs_input", "quota_auto_resume_stale", "quota_auto_resume_disabled")
+    return (@($types | Select-Object -Unique) -join "|")
 }
 
 function Test-HookEntriesContainCommand {
@@ -1134,7 +1151,7 @@ function Test-HookEntriesContainCommand {
         if ($null -ne $entry.PSObject.Properties['matcher']) {
             $entryMatcher = [string]$entry.matcher
         }
-        if ($entryMatcher -ne $Matcher) {
+        if ($entryMatcher -cne $Matcher) {
             continue
         }
 
@@ -1277,7 +1294,7 @@ function Update-ClaudeSettingsHooks {
 
     if (-not $Disable) {
         $notificationEntries += [PSCustomObject]@{
-            matcher = "idle_prompt"
+            matcher = (Get-ClaudeNotificationMatcher)
             hooks = @(
                 [PSCustomObject]@{
                     type = "command"
@@ -1408,12 +1425,60 @@ function Test-ClaudeSettingsCurrentHooks {
     }
 
     return (
-        (Test-HookEntriesContainCommand -Entries @($settings.hooks.Notification) -Matcher "idle_prompt" -Command $notifyCommand) -and
+        (Test-HookEntriesContainCommand -Entries @($settings.hooks.Notification) -Matcher (Get-ClaudeNotificationMatcher) -Command $notifyCommand) -and
         (Test-HookEntriesContainCommand -Entries @($settings.hooks.Stop) -Matcher "" -Command $stopCommand) -and
         (Test-HookEntriesContainCommand -Entries @($settings.hooks.StopFailure) -Matcher "" -Command $stopFailureCommand) -and
         $permissionHookCurrent -and
         $retirementHooksCurrent
     )
+}
+
+# True when code-notify's Claude hooks are installed but do not match this
+# version or the alert types: they still fire, and enabling again updates them.
+function Test-ClaudeHooksOutdated {
+    param([switch]$Project)
+
+    $settingsFile = $script:SettingsFile
+    if ($Project) {
+        $settingsFile = Join-Path (Get-ProjectRoot) ".claude\settings.json"
+    }
+    if (-not (Test-Path $settingsFile)) {
+        return $false
+    }
+
+    $notifyScript = Get-NotifyScript
+    if (Test-ClaudeSettingsCurrentHooks -SettingsFile $settingsFile -NotifyScript $notifyScript) {
+        return $false
+    }
+
+    $settings = Get-Content $settingsFile -Raw | ConvertFrom-Json -ErrorAction SilentlyContinue
+    if (-not $settings -or -not $settings.hooks) {
+        return $false
+    }
+
+    $notifyCommand = Get-ClaudeNotifyCommand -NotifyScript $notifyScript
+    $managed = @(
+        @("Notification", $notifyCommand, (Get-ManagedClaudeNotificationPattern)),
+        @("PermissionRequest", $notifyCommand, (Get-ManagedClaudeNotificationPattern)),
+        @("Stop", (Get-ClaudeStopCommand -NotifyScript $notifyScript), (Get-ManagedClaudeStopPattern)),
+        @("StopFailure", (Get-ClaudeStopFailureCommand -NotifyScript $notifyScript), (Get-ManagedClaudeStopFailurePattern))
+    )
+    foreach ($eventType in (Get-ClaudeEventTypes)) {
+        $managed += ,@($eventType, (Get-ClaudeEventCommand -NotifyScript $notifyScript -EventType $eventType), (Get-ManagedClaudeEventPattern))
+    }
+
+    foreach ($item in $managed) {
+        foreach ($entry in @($settings.hooks.($item[0]))) {
+            if ($null -eq $entry) { continue }
+            foreach ($hook in @($entry.hooks)) {
+                if (Test-ManagedClaudeHookCommand -Hook $hook -ExactCommand $item[1] -Pattern $item[2]) {
+                    return $true
+                }
+            }
+        }
+    }
+
+    return $false
 }
 
 function Test-NotificationsEnabled {
@@ -1787,6 +1852,9 @@ function Show-Status {
         if (Test-NotificationsEnabled -Tool "claude" -Project) {
             Write-Host "[*] Claude project notifications: ENABLED" -ForegroundColor Green
             Write-Host "    Config: $projectSettings" -ForegroundColor Gray
+        } elseif (Test-ClaudeHooksOutdated -Project) {
+            Write-Host "[!] Claude project notifications: REFRESH NEEDED (run: cnp on)" -ForegroundColor Yellow
+            Write-Host "    Config: $projectSettings" -ForegroundColor Gray
         } else {
             Write-Host "[-] Claude project notifications: DISABLED" -ForegroundColor DarkGray
         }
@@ -1807,6 +1875,18 @@ function Show-Status {
             if (Test-NotificationsEnabled -Tool $currentTool) {
                 Write-Host "[*] $displayName notifications: ENABLED" -ForegroundColor Green
                 Write-Host "    Config: $configPath" -ForegroundColor Gray
+                if ($currentTool -eq "claude") {
+                    if ((Test-NotifyTypeEnabled -Type "ask_user") -or (Test-NotifyTypeEnabled -Type "permission_prompt")) {
+                        Write-Host "    Agent input alerts: ENABLED" -ForegroundColor Gray
+                    } else {
+                        Write-Host "    Agent input alerts: disabled (needs ask_user or permission_prompt in $script:NotifyTypesFile)" -ForegroundColor Gray
+                    }
+                    Write-Host "    Usage limit alerts: ENABLED (always on, also when the resume needs you)" -ForegroundColor Gray
+                }
+            } elseif ($currentTool -eq "claude" -and (Test-ClaudeHooksOutdated)) {
+                Write-Host "[!] $displayName notifications: REFRESH NEEDED (run: cn on claude)" -ForegroundColor Yellow
+                Write-Host "    Config: $configPath" -ForegroundColor Gray
+                Write-Host "    Installed hooks do not match this version or your alert types" -ForegroundColor Gray
             } else {
                 Write-Host "[-] $displayName notifications: DISABLED" -ForegroundColor DarkGray
             }
@@ -1819,6 +1899,8 @@ function Show-Status {
 
         if (Test-NotificationsEnabled -Tool "claude" -Project) {
             Write-Host "[*] Claude project notifications: ENABLED" -ForegroundColor Green
+        } elseif (Test-ClaudeHooksOutdated -Project) {
+            Write-Host "[!] Claude project notifications: REFRESH NEEDED (run: cnp on)" -ForegroundColor Yellow
         } else {
             Write-Host "[-] Claude project notifications: DISABLED" -ForegroundColor DarkGray
         }
@@ -3035,8 +3117,49 @@ function Get-ProjectNameForNotification {
     return Split-Path (Get-Location) -Leaf
 }
 
+# Claude hook payloads name their event, and Notification payloads name their
+# type, so those fields alone decide the subtype. Message text, cwd and tool
+# input never do. Returns "" for a payload that names no type: the shared
+# classifier below decides then.
+function Get-ClaudeNotificationSubtype {
+    $eventName = ""
+    $type = ""
+    try {
+        $parsed = $HookData | ConvertFrom-Json -ErrorAction Stop
+        if ($parsed.hook_event_name -is [string]) { $eventName = $parsed.hook_event_name }
+        if ($parsed.notification_type -is [string]) { $type = $parsed.notification_type }
+    } catch {
+        return ""
+    }
+
+    if ($eventName -ceq "PermissionRequest") {
+        return "permission_prompt"
+    }
+    if (-not $type -or ($eventName -and $eventName -cne "Notification")) {
+        return ""
+    }
+
+    $known = @(
+        "permission_prompt", "idle_prompt", "auth_success", "auth_storage_failure",
+        "elicitation_dialog", "elicitation_url_dialog", "agent_needs_input",
+        "quota_auto_resume_stale", "quota_auto_resume_disabled"
+    )
+    if ($known -ccontains $type) {
+        return $type
+    }
+    # An unknown type still never demotes an approval.
+    if ($type -match 'permission|approval|approve') {
+        return "permission_prompt"
+    }
+    return "notification"
+}
+
 function Get-NotificationSubtype {
     param([ref]$ApprovalAction)
+    # Resolved once per run, before the first delivery decision.
+    if ($ClaudeNotificationSubtype) {
+        return $ClaudeNotificationSubtype
+    }
     # Match approval/permission tokens against the structured type field when
     # the payload has one, so free-form message text containing words like
     # "permission" or "approved" can't misclassify (and bypass rate limiting).
@@ -3101,7 +3224,7 @@ function Get-NotificationSubtype {
 function Test-ShouldRateLimitNotificationSubtype {
     param([string]$Subtype)
 
-    return ($Subtype -ne "permission_prompt" -and $Subtype -ne "elicitation_dialog")
+    return (@("permission_prompt", "elicitation_dialog", "agent_needs_input") -notcontains $Subtype)
 }
 
 # Persistent ("sticky") alerts share the bash notifier's config files:
@@ -3109,7 +3232,11 @@ function Test-ShouldRateLimitNotificationSubtype {
 function Get-PersistKey {
     switch ($HookType.ToLower()) {
         "stop" { return "stop" }
-        "notification" { return Get-NotificationSubtype }
+        "notification" {
+            $subtype = Get-NotificationSubtype
+            if ($subtype -eq "auth_storage_failure") { return "auth_success" }
+            return $subtype
+        }
         "pretooluse" { return "ask_user" }
     }
     if (@("SubagentStart", "SubagentStop", "TeammateIdle", "TaskCreated", "TaskCompleted") -contains $HookType) {
@@ -3131,7 +3258,13 @@ function Test-PersistentNotification {
     if (-not $key) {
         return $false
     }
-    return (($raw -split '\|') -contains $key)
+    $persisted = @($raw -split '\|' | ForEach-Object { $_.Trim() })
+    if ($key -eq "agent_needs_input") {
+        # No key of its own: sticky while one of its preferences is both
+        # enabled and persistent.
+        return (@($AgentInputTypes | Where-Object { $persisted -contains $_ }).Count -gt 0)
+    }
+    return ($persisted -contains $key)
 }
 
 function Get-PersistTimeoutSeconds {
@@ -3374,13 +3507,8 @@ function Test-ClaudeDelegatedWorkShouldSuppress {
     return $false
 }
 
-# Mirror of the bash claude_event_alert_enabled: event toasts are opt-in via
-# the pipe-delimited notify-types file (default idle_prompt only). The
-# retirement hooks are installed unconditionally as state signals, so their
-# toast delivery is gated here at runtime.
-function Test-ClaudeEventAlertEnabled {
-    param([string]$Type)
-
+# The enabled alert types, trimmed the way the CLI module reads them.
+function Get-NotifyTypesLocal {
     $typesFile = Join-Path $NotificationsDir "notify-types"
     $current = "idle_prompt"
     if (Test-Path $typesFile) {
@@ -3389,7 +3517,17 @@ function Test-ClaudeEventAlertEnabled {
             $current = $raw.Trim()
         }
     }
-    return (($current -split '\|') -contains $Type)
+    return @($current -split '\|' | ForEach-Object { $_.Trim() })
+}
+
+# Mirror of the bash claude_event_alert_enabled: event toasts are opt-in via
+# the pipe-delimited notify-types file (default idle_prompt only). The
+# retirement hooks are installed unconditionally as state signals, so their
+# toast delivery is gated here at runtime.
+function Test-ClaudeEventAlertEnabled {
+    param([string]$Type)
+
+    return (@(Get-NotifyTypesLocal) -contains $Type)
 }
 
 # SubagentStop is the retirement signal for the persisted snapshot: it clears
@@ -3411,6 +3549,37 @@ if ($ToolName -eq "claude" -and
     }
     if (-not (Test-ClaudeEventAlertEnabled -Type $HookType)) {
         exit 0
+    }
+}
+
+# Claude Notification types that need more than their subtype:
+# - quota_auto_resume_*: the automatic resume after a usage limit now needs the
+#   user. They use the delivery of the limit alert with their own wording.
+# - agent_needs_input: its hook is always installed, so its preferences
+#   (ask_user or permission_prompt) are checked here.
+# - elicitation_url_dialog: an elicitation_dialog with its own wording.
+$ClaudeNotificationSubtype = ""
+$QuotaResume = ""
+$ElicitationUrl = $false
+$AgentInputTypes = @()
+if ($ToolName -eq "claude" -and $HookType -eq "notification") {
+    $ClaudeNotificationSubtype = Get-ClaudeNotificationSubtype
+    switch ($ClaudeNotificationSubtype) {
+        "quota_auto_resume_stale" { $QuotaResume = "stale" }
+        "quota_auto_resume_disabled" { $QuotaResume = "disabled" }
+        "elicitation_url_dialog" {
+            $ElicitationUrl = $true
+            $ClaudeNotificationSubtype = "elicitation_dialog"
+        }
+    }
+    if ($QuotaResume) {
+        $HookType = "StopFailure"
+        $ClaudeNotificationSubtype = ""
+    } elseif ($ClaudeNotificationSubtype -eq "agent_needs_input") {
+        $AgentInputTypes = @(Get-NotifyTypesLocal | Where-Object { @("ask_user", "permission_prompt") -contains $_ })
+        if ($AgentInputTypes.Count -eq 0) {
+            exit 0
+        }
     }
 }
 
@@ -3657,6 +3826,20 @@ switch ($HookType.ToLower()) {
                 )
             }
             "elicitation_dialog" {
+                if ($ElicitationUrl) {
+                    # Fixed wording: the payload's URL and message are the
+                    # server's text and never reach the alert.
+                    $shortPool = @(
+                        "$ToolDisplay needs you to open a link in $ProjectName",
+                        "$ToolDisplay has a link for you to open in $ProjectName",
+                        "An MCP server in $ToolDisplay asks you to open a link in $ProjectName"
+                    )
+                    $longPool = @(
+                        "Attention! An MCP server in $ToolDisplay asks you to open a link in $ProjectName",
+                        "Hey! $ToolDisplay is waiting for you to open a link in $ProjectName"
+                    )
+                    break
+                }
                 $shortPool = @(
                     "$ToolDisplay needs MCP tool input in $ProjectName",
                     "$ToolDisplay is waiting for MCP input in $ProjectName",
@@ -3678,6 +3861,23 @@ switch ($HookType.ToLower()) {
                     "$ToolDisplay authentication is complete in $ProjectName" `
                     "$ToolDisplay is authenticated in $ProjectName"
                 $VoiceMessage = $Message
+            }
+            "auth_storage_failure" {
+                $Title = "$ToolDisplay - Authentication"
+                $shortPool = @(
+                    "$ToolDisplay signed in, but could not save credentials in $ProjectName",
+                    "$ToolDisplay sign-in worked, but credentials were not saved in $ProjectName"
+                )
+                $longPool = @(
+                    "Heads up! $ToolDisplay signed in, but could not save your credentials in $ProjectName",
+                    "$ToolDisplay sign-in succeeded, but the credentials could not be saved in $ProjectName"
+                )
+            }
+            "agent_needs_input" {
+                # Fixed wording: the payload can carry a session label or
+                # message text.
+                $shortPool = @("$ToolDisplay needs your input in $ProjectName")
+                $longPool = @("Attention! $ToolDisplay needs your input in $ProjectName")
             }
             default {
                 $shortPool = @(
@@ -3770,7 +3970,8 @@ switch ($HookType.ToLower()) {
     }
     "stopfailure" {
         # Only the rate_limit error class reaches here (others were normalized
-        # to "error" above): the session/usage limit ended the turn.
+        # to "error" above): the session/usage limit ended the turn. The quota
+        # follow-ups share this alert and replace its wording.
         $Title = "$ToolDisplay - Limit Reached"
         $shortPool = @(
             "$ToolDisplay hit the usage limit in $ProjectName",
@@ -3784,6 +3985,15 @@ switch ($HookType.ToLower()) {
             "Oh no! $ToolDisplay stopped mid-task in $ProjectName until your usage resets",
             "Oops! $ToolDisplay is waiting out the usage limit in $ProjectName before it can continue"
         )
+        if ($QuotaResume -eq "stale") {
+            $Title = "$ToolDisplay - Usage Limit Reset"
+            $shortPool = @("Press Enter to resume $ToolDisplay in $ProjectName")
+            $longPool = @("The usage limit has reset. Press Enter to resume $ToolDisplay in $ProjectName")
+        } elseif ($QuotaResume -eq "disabled") {
+            $Title = "$ToolDisplay - Automatic Resume Ended"
+            $shortPool = @("$ToolDisplay stopped retrying in $ProjectName. Continue manually when ready")
+            $longPool = @("Heads up! $ToolDisplay stopped retrying after the usage limit in $ProjectName. Continue manually when ready")
+        }
         $Message = Select-WordedMessage -Short $shortPool -Long $longPool -Style $BannerWording
         $VoiceMessage = Select-WordedMessage -Short $shortPool -Long $longPool -Style $VoiceWording
     }
@@ -3806,6 +4016,30 @@ switch ($HookType.ToLower()) {
             "Hold up! An error occurred while $ToolDisplay was working in $ProjectName",
             "Trouble ahead! Please check the error $ToolDisplay just hit in $ProjectName"
         )
+        # Some error classes name a cause to act on, so the alert says which.
+        # Fixed wording: the payload's own error text never reaches the alert.
+        switch -CaseSensitive ($StopFailureErrorType) {
+            "authentication_failed" {
+                $shortPool = @("$ToolDisplay could not authenticate in $ProjectName. Check your login or token")
+                $longPool = @("Heads up! $ToolDisplay stopped in $ProjectName because it could not authenticate. Sign in again or refresh the credentials you configured")
+            }
+            "oauth_org_not_allowed" {
+                $shortPool = @("$ToolDisplay stopped in ${ProjectName}: your organization does not allow this sign-in. Ask your admin")
+                $longPool = @("Heads up! $ToolDisplay stopped in $ProjectName because your organization does not allow this sign-in. Ask your admin about access")
+            }
+            "account_on_hold" {
+                $shortPool = @("$ToolDisplay stopped in ${ProjectName}: your account is on hold")
+                $longPool = @("Heads up! $ToolDisplay stopped in $ProjectName because your account is on hold. Please check your account")
+            }
+            "billing_error" {
+                $shortPool = @("$ToolDisplay stopped in ${ProjectName}: check your billing")
+                $longPool = @("Heads up! $ToolDisplay stopped in $ProjectName because of a billing problem. Please check your plan or credits")
+            }
+            "cloud_credential_error" {
+                $shortPool = @("$ToolDisplay could not load your cloud credentials in $ProjectName")
+                $longPool = @("Heads up! $ToolDisplay stopped in $ProjectName because it could not load your cloud credentials. Please refresh them")
+            }
+        }
         $Message = Select-WordedMessage -Short $shortPool -Long $longPool -Style $BannerWording
         $VoiceMessage = Select-WordedMessage -Short $shortPool -Long $longPool -Style $VoiceWording
     }

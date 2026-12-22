@@ -13,8 +13,10 @@ if ! command -v pwsh >/dev/null 2>&1; then
     exit 0
 fi
 
-ps_script="$(mktemp)"
-trap 'rm -f "$ps_script"' EXIT
+# pwsh on Windows accepts only a .ps1 file for -File.
+script_dir="$(mktemp -d)"
+ps_script="$script_dir/test.ps1"
+trap 'rm -rf "$script_dir"' EXIT
 
 cat > "$ps_script" <<'EOF'
 param([string]$InstallerPath)
@@ -99,7 +101,7 @@ try {
     if (-not (Test-HookEntriesContainCommand -Entries @($settings.hooks.Notification) -Matcher "custom_prompt" -Command "echo custom notification")) {
         throw "custom Notification hook was removed during enable"
     }
-    if (-not (Test-HookEntriesContainCommand -Entries @($settings.hooks.Notification) -Matcher "idle_prompt" -Command $notifyCommand)) {
+    if (-not (Test-HookEntriesContainCommand -Entries @($settings.hooks.Notification) -Matcher "idle_prompt|agent_needs_input|quota_auto_resume_stale|quota_auto_resume_disabled" -Command $notifyCommand)) {
         throw "current Claude Notification hook was not added"
     }
     if (-not (Test-HookEntriesContainCommand -Entries @($settings.hooks.Stop) -Matcher "" -Command $stopCommand)) {
@@ -154,7 +156,7 @@ try {
             throw "managed $eventType hook should be removed during disable"
         }
     }
-    if (Test-HookEntriesContainCommand -Entries @($settings.hooks.Notification) -Matcher "idle_prompt" -Command $notifyCommand) {
+    if (Test-HookEntriesContainCommand -Entries @($settings.hooks.Notification) -Matcher "idle_prompt|agent_needs_input|quota_auto_resume_stale|quota_auto_resume_disabled" -Command $notifyCommand) {
         throw "managed Notification hook should be removed during disable"
     }
 

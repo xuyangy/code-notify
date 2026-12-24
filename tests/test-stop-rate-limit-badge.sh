@@ -432,4 +432,24 @@ printf '%s\n' '{"session_id":"sess1","notification_type":"permission_prompt"}' |
     || fail "permission prompt must still badge and notify"
 pass "approval requests still take priority over the spinner"
 
+# A turn that ends with a background shell running is badged 🐚, with or
+# without its alert, and the next Stop without one is an ordinary completion.
+shell_stop='{"session_id":"sess1","background_tasks":[{"type":"shell","status":"running"}]}'
+reset_window
+date +%s > "$state_dir/@1.@code_notify_running"
+run_stop --hook-data "$shell_stop" CODE_NOTIFY_STOP_RATE_LIMIT_SECONDS=0
+[[ "$(window_name)" == "🐚 proj" && ! -s "$state_dir/@1.@code_notify_running" ]] \
+    || fail "Stop with a running shell must end the run with the shell badge (got: $(window_name))"
+[[ -s "$deliver_log" ]] || fail "Stop with a running shell must still notify"
+run_stop --hook-data '{"session_id":"sess1","background_tasks":[]}' \
+    CODE_NOTIFY_STOP_RATE_LIMIT_SECONDS=0
+[[ "$(window_name)" == "🟢 proj" ]] \
+    || fail "Stop without a running shell must restore the completion badge (got: $(window_name))"
+reset_window
+date +%s > "$stop_stamp"
+run_stop --hook-data "$shell_stop" CODE_NOTIFY_STOP_RATE_LIMIT_SECONDS=600
+[[ "$(window_name)" == "🐚 proj" && ! -s "$deliver_log" ]] \
+    || fail "a rate-limited Stop with a running shell must badge silently (got: $(window_name))"
+pass "a running background shell gets its own completion badge"
+
 echo "All stop rate-limit badge tests passed"

@@ -74,7 +74,18 @@ check "running cloud session" \
 check "running teammate alone" \
     '{"background_tasks":[{"id":"t","type":"teammate","status":"running"}]}' "clear"
 check "running shell only" \
-    '{"background_tasks":[{"id":"s","type":"shell","status":"running"}]}' "clear"
+    '{"background_tasks":[{"id":"s","type":"shell","status":"running"}]}' "shell"
+check "pending shell" \
+    '{"background_tasks":[{"id":"s","type":"shell","status":"pending"}]}' "clear"
+check "completed shell" \
+    '{"background_tasks":[{"id":"s","type":"shell","status":"completed"}]}' "clear"
+# A delegate wins over a shell whichever is listed first.
+check "running shell before a running subagent" \
+    '{"background_tasks":[{"type":"shell","status":"running"},{"type":"subagent","status":"running"}]}' "running"
+check "running subagent before a running shell" \
+    '{"background_tasks":[{"type":"subagent","status":"running"},{"type":"shell","status":"running"}]}' "running"
+check "malformed entry beside a running shell" \
+    '{"background_tasks":["oops",{"type":"shell","status":"running"}]}' "shell"
 check "empty registry" '{"background_tasks":[]}' "clear"
 # A teammate beside a real delegate must not hide that delegate.
 check "running workflow beside a running teammate" \

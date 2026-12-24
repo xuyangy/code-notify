@@ -670,6 +670,7 @@ When notifications are triggered, Code-Notify prepends an emoji icon to the term
 | Event/Hook Type | Subtype/Condition | Badge Icon | Description / Scenario |
 | --- | --- | :---: | --- |
 | `stop` | - | `🟢` | Task completed |
+| `stop` | background shell running | `🐚` | Claude's turn ended, but a shell it started still runs (a dev server counts) |
 | `TaskCompleted` | - | `📗` | Agent-team task completed |
 | `notification` | `idle_prompt` | `🥱` | AI is idle, waiting for input |
 | `notification` | `permission_prompt` | `💬` | AI needs tool permission (Y/n) |

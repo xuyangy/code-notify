@@ -691,7 +691,8 @@ TMUX_SESSIONS_LINE_ATTENTION_ICONS='💬|🙋|🧨|⏳|📢'
 # TMUX_SESSIONS_LINE_DONE_ON and _OFF on the sessions line: amber,
 # foreground only so it reads on any status bar colour. tmux draws the hex
 # colour exactly on an RGB-capable terminal and the nearest of 256 elsewhere. One attribute per
-# #[...]: a comma would split the #{?...} the name is drawn in.
+# #[...]: a comma would split the #{?...} the name is drawn in. 🐚 is left out:
+# the turn ended, but a background shell still runs.
 TMUX_SESSIONS_LINE_DONE_ICONS='🟢|🥱'
 TMUX_SESSIONS_LINE_DONE_ON='#[fg=#ffbf00]'
 TMUX_SESSIONS_LINE_DONE_OFF='#[fg=default]'

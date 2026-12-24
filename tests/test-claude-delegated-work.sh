@@ -120,6 +120,9 @@ run_notifier stop '{"session_id":"sess1","stop_hook_active":false,"background_ta
 # delay the main agent's completion badge.
 run_notifier stop '{"session_id":"sess1","stop_hook_active":false,"background_tasks":[{"id":"shell-1","type":"shell","status":"running"}]}'
 [[ "$(notification_lines)" -eq 3 ]] || fail "running shell task should not defer agent completion"
+[[ "$(tail -n 1 "$notification_log")" == *"🐚"*"Shell Running"* ]] ||
+    fail "running shell task should be named in the completion"
+[[ ! -e "$marker_sess1" ]] || fail "running shell task should not persist delegated-work state"
 
 run_notifier stop '{"session_id":"sess1","stop_hook_active":false,"background_tasks":[{"id":"agent-pending","type":"subagent","status":"pending"}]}'
 [[ "$(notification_lines)" -eq 3 ]] || fail "pending subagent should defer agent completion"

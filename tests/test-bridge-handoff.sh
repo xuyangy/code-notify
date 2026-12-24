@@ -102,6 +102,12 @@ run_notifier stop claude "$stop_payload"
     fail "pending bridge Stop should use the handoff subtitle"
 pass "pending bridge Stop is announced as a handoff"
 
+# A background shell does not change a handoff.
+run_notifier stop claude '{"session_id":"sess1","stop_hook_active":false,"background_tasks":[{"type":"shell","status":"running"}]}'
+[[ "$(last_notification)" == *"Bridge Message Sent"* && "$(last_notification)" != *"🐚"* ]] ||
+    fail "a handoff should keep its wording and icon while a shell runs"
+pass "handoff wins over a running background shell"
+
 # The long wording presents the handoff as informational.
 CODE_NOTIFY_BANNER_WORDING=long run_notifier stop claude "$stop_payload"
 [[ "$(last_notification)" == *"Just for your information, Claude sent a bridge message to the other agent, no action needed from you."* ]] ||

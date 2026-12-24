@@ -1648,7 +1648,12 @@ get_delegated_work_marker_file() {
 #                   long-running cloud session can hold this state until the
 #                   marker TTL expires - pre-existing, and not something the
 #                   payload lets this script detect.
-#   clear         - the documented array is present with no running delegate.
+#   shell         - no running delegate, but a background shell still runs.
+#                   The turn is over exactly as for "clear"; only the badge
+#                   and wording differ. A long-lived dev server is reported
+#                   the same way, because the payload does not mark services.
+#   clear         - the documented array is present with no running delegate
+#                   or shell.
 #                   Entries that are not objects with string type/status are
 #                   ignored rather than poisoning the scan; both backends must
 #                   agree here, so the classification is element-level in each.
@@ -1675,6 +1680,9 @@ get_claude_delegated_work_state() {
                     (.type == "subagent" or .type == "workflow" or
                      .type == "cloud session" or .type == "remote_agent"))
                 then "running"
+                elif any(.background_tasks[]?;
+                    well_formed and .type == "shell" and .status == "running")
+                then "shell"
                 else "clear" end
             else
                 "unknown"
@@ -1689,17 +1697,19 @@ try:
     if not isinstance(tasks, list):
         state = "unknown"
     else:
-        def running(kinds):
+        def running(kinds, statuses=("running", "pending")):
             return any(
                 isinstance(task, dict)
                 and isinstance(task.get("type"), str)
                 and isinstance(task.get("status"), str)
                 and task.get("type") in kinds
-                and task.get("status") in {"running", "pending"}
+                and task.get("status") in statuses
                 for task in tasks
             )
         if running({"subagent", "workflow", "cloud session", "remote_agent"}):
             state = "running"
+        elif running({"shell"}, ("running",)):
+            state = "shell"
         else:
             state = "clear"
 except Exception:
@@ -1709,7 +1719,7 @@ print(state, end="")
     fi
 
     case "$state" in
-        "running"|"clear"|"unknown") printf '%s\n' "$state" ;;
+        "running"|"shell"|"clear"|"unknown") printf '%s\n' "$state" ;;
         *) printf '%s\n' "unknown" ;;
     esac
 }
@@ -1833,7 +1843,9 @@ notify_alert_type_enabled() {
 # Reconcile Stop against its task-registry snapshot, then answer whether this
 # Stop (or a later native idle_prompt) must be hidden. An unreadable Stop keeps
 # an existing marker but never creates one, avoiding both premature clearing
-# and guesses from an unverified payload.
+# and guesses from an unverified payload. Sets CLAUDE_SHELL_RUNNING=1 for a Stop
+# that leaves a background shell running, so it must not run in a subshell.
+CLAUDE_SHELL_RUNNING=0
 claude_delegated_work_should_suppress() {
     local state
     [[ "$TOOL_NAME" == "claude" ]] || return 1
@@ -1845,7 +1857,8 @@ claude_delegated_work_should_suppress() {
                 mark_delegated_work_running
                 return 0
                 ;;
-            "clear")
+            "shell"|"clear")
+                [[ "$state" != "shell" ]] || CLAUDE_SHELL_RUNNING=1
                 clear_delegated_work_marker
                 return 1
                 ;;
@@ -2789,6 +2802,23 @@ case "$HOOK_TYPE" in
             "Complete! $TOOL_DISPLAY finished, so take a look whenever it suits you" \
             "All wrapped up! $TOOL_DISPLAY finished, so let me know what you think"
         SOUND="Glass"
+        # The turn ended with a background shell still running. A working
+        # teammate or a bridge handoff says more about who acts next, so
+        # either keeps its own wording and the plain completion icon.
+        if [[ "$CLAUDE_SHELL_RUNNING" == "1" ]] &&
+            [[ "$CLAUDE_TEAMMATE_HOLD" != "1" ]] && [[ "$BRIDGE_HANDOFF" != "1" ]]; then
+            TITLE="$TOOL_DISPLAY 🐚"
+            BADGE_ICON="🐚"
+            SUBTITLE="Turn Complete, Shell Running"
+            set_event_messages \
+                "$TOOL_DISPLAY completed its turn, a shell is still running" \
+                "$TOOL_DISPLAY is done for now, a shell is still running" \
+                "$TOOL_DISPLAY wrapped up its turn, a shell is still busy" \
+                -- \
+                "Turn complete! $TOOL_DISPLAY is done for now, but a shell is still running" \
+                "$TOOL_DISPLAY finished its turn. A shell command is still running in the background" \
+                "Heads up! $TOOL_DISPLAY is done for now, and a shell is still busy"
+        fi
         # The lead's turn ended while a teammate still works (the tmux spinner
         # stays up as the clock): say both, so the toast does not read as if
         # all work is finished.

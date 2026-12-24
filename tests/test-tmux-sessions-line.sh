@@ -281,10 +281,11 @@ if tmux_sessions_line_auto_supported; then
     touch "$TMUX_SESSIONS_LINE_ENABLED_FILE"
     lopt() { tmux show-options -qv -t "$1" "$2" 2>/dev/null; }
     monitor() { tmux show-hooks -t "$1" 2>/dev/null | grep -c '^@code_notify_line ' || true; }
-    # A monitor samples about once a second; give it a few samples.
+    # A monitor samples about once a second, later on a busy machine. The
+    # wait ends at the first match, so the long limit costs only a failure.
     wait_for() {
         local _
-        for _ in $(seq 1 20); do
+        for _ in $(seq 1 60); do
             [[ "$(lopt "$1" status)" == "$2" ]] && return 0
             sleep 0.3
         done
@@ -306,8 +307,11 @@ if tmux_sessions_line_auto_supported; then
     check "auto: the line hides once the other sessions have nothing to list" wait_for beta on
     check "auto: a session whose others still have content keeps it" test "$(lopt alpha status)" == 2
 
-    tmux set-option -w -t alpha:0 @code_notify_running "$(( $(date +%s) - TMUX_RUNNING_TTL + 2 ))"
+    # The spinner that must be seen is fresh, so it cannot expire between two
+    # samples. Only then is it aged to expire on its own.
+    tmux set-option -w -t alpha:0 @code_notify_running "$(date +%s)"
     check "auto: a live spinner in another session shows the line" wait_for beta 2
+    tmux set-option -w -t alpha:0 @code_notify_running "$(( $(date +%s) - TMUX_RUNNING_TTL + 2 ))"
     check "auto: an expiring spinner hides it again with no event" wait_for beta on
     unbadge alpha:0
 

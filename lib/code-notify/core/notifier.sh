@@ -417,18 +417,24 @@ sys.exit(1)
 # question needs attention before the call returns. An asynchronous call
 # can be rejected, so wait for Codex to confirm it displayed the question.
 # Codex rejects request_user_input from spawned agents after PreToolUse.
+# A blocking question whose text is unreadable still waits for an answer, so
+# it gets a generic text instead of no alert.
 get_codex_question() {
     if has_jq; then
         jq -er '
             (.tool_name | strings | sub("^functions[.]"; "")) as $name
-            | (.tool_input.questions | arrays | select(length > 0)) as $questions
+            | (try .tool_input.questions catch null) as $questions
             | if .hook_event_name == "PreToolUse" and $name == "request_user_input" then
                 select((.agent_id // "") == "")
-                | select(all($questions[]; .question | type == "string" and length > 0))
-                | "blocking:" + $questions[0].question
+                | "blocking:" + (try ($questions
+                    | select(type == "array" and length > 0)
+                    | select(all(.[]; .question | type == "string" and length > 0))
+                    | .[0].question) catch null
+                    // "Codex needs your input")
               elif .hook_event_name == "PostToolUse" and $name == "request_user_input_async" then
                 (.tool_response | if type == "string" then fromjson else . end)
                 | select(.accepted == true)
+                | select($questions | type == "array" and length > 0)
                 | select(all($questions[]; .title | type == "string" and length > 0))
                 | "async:" + $questions[0].title
               else empty end
@@ -442,27 +448,62 @@ try:
     if name.startswith("functions."):
         name = name[len("functions."):]
     event = hook["hook_event_name"]
-    questions = hook["tool_input"]["questions"]
-    if not isinstance(questions, list) or not questions:
-        sys.exit(1)
     if event == "PreToolUse" and name == "request_user_input":
         if hook.get("agent_id"):
             sys.exit(1)
-        kind, field = "blocking", "question"
-    elif event == "PostToolUse" and name == "request_user_input_async":
+        text = "Codex needs your input"
+        try:
+            asked = [q["question"] for q in hook["tool_input"]["questions"]]
+            if asked and all(isinstance(q, str) and q for q in asked):
+                text = asked[0]
+        except (KeyError, TypeError):
+            pass
+        print("blocking:" + text)
+        sys.exit(0)
+    questions = hook["tool_input"]["questions"]
+    if not isinstance(questions, list) or not questions:
+        sys.exit(1)
+    if event == "PostToolUse" and name == "request_user_input_async":
         result = hook["tool_response"]
         if isinstance(result, str):
             result = json.loads(result)
         if result["accepted"] is not True:
             sys.exit(1)
-        kind, field = "async", "title"
     else:
         sys.exit(1)
-    if not all(isinstance(q[field], str) and q[field] for q in questions):
+    if not all(isinstance(q["title"], str) and q["title"] for q in questions):
         sys.exit(1)
-    print(kind + ":" + questions[0][field])
+    print("async:" + questions[0]["title"])
 except (AttributeError, KeyError, TypeError, ValueError):
     sys.exit(1)
+' 2>/dev/null
+    else
+        # No JSON parser: recognize a blocking question by its raw fields.
+        # Codex writes agent_id ahead of tool_input. One found later may be
+        # part of the arguments, so it does not silence the alert.
+        local payload
+        local event_re='"hook_event_name"[[:space:]]*:[[:space:]]*"PreToolUse"'
+        local tool_re='"tool_name"[[:space:]]*:[[:space:]]*"(functions[.])?request_user_input"'
+        local agent_re='"agent_id"[[:space:]]*:[[:space:]]*"[^"]'
+        payload=$(cat)
+        [[ "$payload" =~ $event_re && "$payload" =~ $tool_re ]] || return 1
+        [[ ! "${payload%%\"tool_input\"*}" =~ $agent_re ]] || return 1
+        printf 'blocking:Codex needs your input\n'
+    fi
+}
+
+# True when the payload itself, not a tool argument inside it, says the
+# request was accepted automatically. The raw match keeps the parser off
+# ordinary events. Without a parser the origin is unknown, so the alert stays.
+hook_auto_accepted() {
+    local marker_re='"autoAccepted"[[:space:]]*:[[:space:]]*true'
+    [[ "$HOOK_DATA" =~ $marker_re ]] || return 1
+    if has_jq; then
+        printf '%s' "$HOOK_DATA" | jq -e '.autoAccepted == true' >/dev/null 2>&1
+    elif has_python3; then
+        printf '%s' "$HOOK_DATA" | python3 -I -S -c '
+import json, sys
+sys.exit(0 if json.load(sys.stdin).get("autoAccepted") is True else 1)
 ' 2>/dev/null
     else
         return 1
@@ -2215,10 +2256,8 @@ should_suppress_notification() {
         return 0
     fi
 
-    if [[ -n "$HOOK_DATA" ]]; then
-        if echo "$HOOK_DATA" | grep -q '"autoAccepted":\s*true' 2>/dev/null; then
-            return 0
-        fi
+    if hook_auto_accepted; then
+        return 0
     fi
 
     # Rate limit stop notifications to prevent spam from parallel sub-agents.
@@ -2253,12 +2292,7 @@ CODEX_QUESTION_TEXT=""
 if [[ "$TOOL_NAME" == "codex" && "$HOOK_TYPE" == "Question" ]]; then
     notify_alert_type_enabled "ask_user" || exit 0
     codex_question_hook_installed || exit 0
-    # A blocking question with unreadable text still needs an answer.
-    question=$(printf '%s' "$HOOK_DATA" | get_codex_question) ||
-        question=$(printf '%s' "$HOOK_DATA" | jq -er '
-            select(.hook_event_name == "PreToolUse" and (.agent_id // "") == "")
-            | select(.tool_name | test("^(functions[.])?request_user_input$"))
-            | "blocking:Codex needs your input"' 2>/dev/null) || exit 0
+    question=$(printf '%s' "$HOOK_DATA" | get_codex_question) || exit 0
     CODEX_QUESTION_KIND="${question%%:*}"
     CODEX_QUESTION_TEXT="${question#*:}"
     PROJECT_NAME="${RAW_ARG3:-$(get_codex_project_name)}"
@@ -2514,7 +2548,9 @@ case "$HOOK_TYPE" in
     "PreToolUse")
         # PostToolUse resumes a blocking question after the answer. Codex
         # keeps working while an asynchronous question is open.
-        if [[ "$CODEX_QUESTION_KIND" != "async" ]]; then
+        if [[ "$CODEX_QUESTION_KIND" == "blocking" ]]; then
+            tmux_running_pause_for_input question "$HOOK_DATA" 2>/dev/null || true
+        elif [[ "$CODEX_QUESTION_KIND" != "async" ]]; then
             tmux_running_pause_for_input 2>/dev/null || true
         fi
         TMUX_BADGE_RUNNING_GUARD=1

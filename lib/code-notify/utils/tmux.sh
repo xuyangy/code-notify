@@ -2068,7 +2068,8 @@ tmux_agent_exit_sweep() {
                 if [[ "$current_pid" == "$pid" ]]; then
                     tmux set-option -wu -t "$window_id" @code_notify_running 2>/dev/null
                     tmux_running_gen_clear "$window_id"
-                    tmux set-option -wu -t "$window_id" @code_notify_resume_pending 2>/dev/null
+                    tmux set-option -wu -t "$window_id" @code_notify_resume_pending \; \
+                        set-option -wu -t "$window_id" @code_notify_question 2>/dev/null
                     tmux_resume_flag_clear "$window_id"
                     tmux set-option -wu -t "$window_id" @code_notify_pause_fp 2>/dev/null
                     tmux_running_settle_disarm "$window_id"
@@ -3477,11 +3478,12 @@ tmux_running_gen_clear() {
 # which folds the engage-clear and this marker into one target capture.
 tmux_running_start() {
     tmux_sessions_line_heal
-    if ! tmux_running_enabled; then
-        # Starting or resuming work is still an engage-clear signal when the
+    if ! tmux_running_enabled && [[ "${1:-}" != resume ]]; then
+        # Starting work is still an engage-clear signal when the
         # running indicator is disabled. This is also Antigravity's clear path:
         # its first PreToolUse replaces the prompt-submit event it does not emit.
         tmux_badge_clear_current
+        tmux_wait_clear_current
         return 0
     fi
     tmux_focus_available || return 0
@@ -3494,6 +3496,30 @@ tmux_running_start() {
     tmux_running_transition_lock_acquire "$window_id" || return 0
     transition_lock="$TMUX_RUNNING_TRANSITION_LOCKDIR"
     transition_token="$TMUX_RUNNING_TRANSITION_LOCKTOKEN"
+    if [[ "${1:-}" == resume ]]; then
+        # A resume answers the wait its caller saw ($2). Another hook may have
+        # ended that wait, or a question may have opened, before the lock.
+        if [[ "$(tmux_resume_wait_state "$window_id")" != "${2:-}" ]]; then
+            tmux_running_transition_lock_release "$transition_lock" "$transition_token"
+            return 0
+        fi
+        # Approvals of other panes arrived during a question and may still be
+        # open: the window goes on waiting for them.
+        if tmux_wait_hand_over_locked "$window_id" "$pane_id"; then
+            tmux_running_transition_lock_release "$transition_lock" "$transition_token"
+            tmux_resume_poll_schedule
+            return 0
+        fi
+        if ! tmux_running_enabled; then
+            tmux_badge_clear_locked "$window_id"
+            tmux set-option -wu -t "$window_id" @code_notify_resume_pending \; \
+                set-option -wu -t "$window_id" @code_notify_question \; \
+                set-option -wu -t "$window_id" @code_notify_pause_fp 2>/dev/null
+            tmux_resume_flag_clear "$window_id"
+            tmux_running_transition_lock_release "$transition_lock" "$transition_token"
+            return 0
+        fi
+    fi
     tmux set-option -wu -t "$window_id" @code_notify_delegated 2>/dev/null
     if tmux_running_spinner_enabled; then
         spinner=1
@@ -3512,7 +3538,8 @@ tmux_running_start() {
     tmux_running_gen_set "$window_id"
     # A new prompt or a resumed tool turn supersedes any earlier input wait —
     # and any pending post-completion idle nudge.
-    tmux set-option -wu -t "$window_id" @code_notify_resume_pending 2>/dev/null
+    tmux set-option -wu -t "$window_id" @code_notify_resume_pending \; \
+        set-option -wu -t "$window_id" @code_notify_question 2>/dev/null
     tmux_resume_flag_clear "$window_id"
     tmux set-option -wu -t "$window_id" @code_notify_pause_fp 2>/dev/null
     tmux_idle_watch_disarm "$window_id"
@@ -3780,6 +3807,7 @@ tmux_prompt_submit() {
         # gated on tmux_badge_enabled — badges left from before the feature
         # was disabled should still clear.
         tmux_badge_clear_current
+        tmux_wait_clear_current
         return 0
     fi
 
@@ -3856,6 +3884,7 @@ tmux_prompt_submit() {
     # Drop the input pause and the idle watch in one tmux call (the same
     # clears as tmux_idle_watch_disarm and the pause teardown).
     tmux set-option -wu -t "$window_id" @code_notify_resume_pending \; \
+        set-option -wu -t "$window_id" @code_notify_question \; \
         set-option -wu -t "$window_id" @code_notify_pause_fp \; \
         set-option -wu -t "$window_id" @code_notify_idle_watch 2>/dev/null
     tmux_resume_flag_clear "$window_id"
@@ -3887,6 +3916,10 @@ tmux_prompt_submit() {
 # clears normally. Callers that take the indicator down for other reasons
 # (input pauses, auth completion, synthetic sweeps) must not pass the flag —
 # a pending hint describes a future Stop, not their event.
+#
+# Pass "pause" from an input pause. A window with an open blocking question is
+# already waiting, so this changes nothing there: another request does not
+# answer the question.
 # shellcheck disable=SC2120  # the flag is passed by notifier.sh, not this file
 tmux_running_stop() {
     local honor_queued="${1:-}"
@@ -3918,6 +3951,11 @@ tmux_running_stop() {
     # this window, so a guard that holds now still holds when they land.
     if ! tmux_running_guard_admits_locked "$window_id"; then
         TMUX_RUNNING_GUARD_REJECTED=1
+        tmux_running_transition_lock_release "$transition_lock" "$transition_token"
+        return 0
+    fi
+    if [[ "$honor_queued" == pause ]] &&
+        [[ -n "$(tmux show-options -wqv -t "$window_id" @code_notify_question 2>/dev/null)" ]]; then
         tmux_running_transition_lock_release "$transition_lock" "$transition_token"
         return 0
     fi
@@ -3981,9 +4019,11 @@ tmux_running_stop() {
     # nothing re-arms would orphan that badge forever once the agent exits.
     if [[ "$honor_queued" == consume-queued-prompt ]]; then
         tmux set-option -wu -t "$window_id" @code_notify_codex_turn \; \
+            set-option -wu -t "$window_id" @code_notify_question \; \
             set-option -wu -t "$window_id" @code_notify_resume_pending 2>/dev/null
     else
-        tmux set-option -wu -t "$window_id" @code_notify_resume_pending 2>/dev/null
+        tmux set-option -wu -t "$window_id" @code_notify_question \; \
+            set-option -wu -t "$window_id" @code_notify_resume_pending 2>/dev/null
     fi
     tmux_resume_flag_clear "$window_id"
     tmux set-option -wu -t "$window_id" @code_notify_pause_fp 2>/dev/null
@@ -4079,10 +4119,20 @@ tmux_resume_flag_clear() {
 # turn is running, so any pane activity after them (clicking the toast focuses
 # and repaints the TUI, typing the next prompt echoes) would light the spinner
 # with nothing going on.
+#
+# Pass "question" and the hook payload for a blocking Codex question. Its id in
+# @code_notify_question limits what ends the wait (see tmux_question_answered).
+# Later requests leave that pause as it is; a watched one only adds its pane's
+# flag, so that the window can go on waiting for it after the answer.
 tmux_running_pause_for_input() {
-    local watch="${1:-}"
+    local watch="${1:-}" question_id=""
     tmux_focus_available || return 0
-    tmux_running_stop
+    if [[ "$watch" == question ]]; then
+        question_id=$(tmux_question_id "${2:-}")
+        tmux_running_stop
+    else
+        tmux_running_stop pause
+    fi
     # The stop above rejected this synthetic child under the lock: the run it
     # was scheduled against is gone, so there is no pause to park either.
     if [[ "${TMUX_RUNNING_GUARD_REJECTED:-0}" == "1" ]]; then
@@ -4133,12 +4183,23 @@ tmux_running_pause_for_input() {
         tmux_running_transition_lock_release "$transition_lock" "$transition_token"
         return 0
     fi
+    if [[ -z "$question_id" ]] &&
+        [[ -n "$(tmux show-options -wqv -t "$window_id" @code_notify_question 2>/dev/null)" ]]; then
+        [[ "$watch" != watch ]] || tmux_resume_flag_set "$window_id" "$pane_id"
+        tmux_running_transition_lock_release "$transition_lock" "$transition_token"
+        return 0
+    fi
     # A real notification for a known queued ask supersedes the synthetic
     # post-rejection dialog watch. Retire its grace before arming this pause so
     # the sweep cannot deliver a duplicate permission_prompt for the dialog
     # this hook already announced.
     tmux set-option -wu -t "$window_id" @code_notify_dialog_grace 2>/dev/null
-    tmux set-option -w -t "$window_id" @code_notify_resume_pending "$now" 2>/dev/null
+    if [[ -n "$question_id" ]]; then
+        tmux set-option -w -t "$window_id" @code_notify_resume_pending "$now" \; \
+            set-option -w -t "$window_id" @code_notify_question "$question_id" 2>/dev/null
+    else
+        tmux set-option -w -t "$window_id" @code_notify_resume_pending "$now" 2>/dev/null
+    fi
     tmux_resume_flag_set "$window_id" "$pane_id"
     # The answer itself emits no hook (see TMUX_RESUME_POLL_SECONDS), so watch
     # the pane while the dialog is outstanding. The deferred snapshot is the
@@ -4187,18 +4248,102 @@ tmux_running_pause_for_input() {
 # PreToolUse/PostToolUse hooks call this after a user action. It is a no-op
 # unless the same window previously emitted an input/approval request, so the
 # extra hook events never create a spinner for unrelated tool completions.
+# While a blocking Codex question is open, only that question's own result ends
+# the wait, so the hook payload on stdin is read then.
 tmux_running_resume_after_input() {
     tmux_focus_available || return 0
 
-    local target session_id window_id pane_id pending
+    local target session_id window_id pane_id wait_state payload=""
     target=$(tmux_focus_capture_target) || return 0
     read -r session_id window_id pane_id <<< "$target"
     local window_re='^@[0-9]+$'
     [[ "$window_id" =~ $window_re ]] || return 0
-    pending=$(tmux show-options -wqv -t "$window_id" @code_notify_resume_pending 2>/dev/null)
-    [[ -n "$pending" ]] || return 0
+    wait_state=$(tmux_resume_wait_state "$window_id")
+    [[ -n "${wait_state%%|*}" ]] || return 0
+    if [[ -n "${wait_state#*|}" ]]; then
+        [[ -t 0 ]] || payload=$(cat 2>/dev/null)
+        tmux_question_answered "${wait_state#*|}" "$payload" || return 0
+    fi
 
-    tmux_running_start resume
+    tmux_running_start resume "$wait_state"
+    return 0
+}
+
+# "<pause epoch>|<open question>" for a window. The question is its
+# tool_use_id, or "-" when the payload had none.
+tmux_resume_wait_state() {
+    tmux display-message -p -t "$1" \
+        '#{@code_notify_resume_pending}|#{@code_notify_question}' 2>/dev/null
+}
+
+# True when payload $2 is the PostToolUse of open question $1. No other hook
+# proves an answer: subagents share the pane, and code mode can run another
+# tool of the parent turn while the question is open. A question that ends
+# without a PostToolUse waits for the next prompt, Stop or Interrupt.
+#
+# The raw payload is matched so that a subagent's tool hooks start no JSON
+# parser. Quotes inside JSON strings are escaped, and the fields may come in
+# any order.
+tmux_question_answered() {
+    local question_id="$1" payload="$2"
+    local event_re='"hook_event_name"[[:space:]]*:[[:space:]]*"PostToolUse"'
+    local tool_re='"tool_name"[[:space:]]*:[[:space:]]*"(functions[.])?request_user_input"'
+    local agent_re='"agent_id"[[:space:]]*:[[:space:]]*"[^"]'
+    [[ "$payload" =~ $event_re && "$payload" =~ $tool_re ]] || return 1
+    [[ ! "$payload" =~ $agent_re ]] || return 1
+    [[ "$question_id" == "-" ]] ||
+        [[ "$(tmux_question_id "$payload")" == "$question_id" ]]
+}
+
+# The tool_use_id of a question payload, or "-" when it has none that is safe
+# to store in a tmux option.
+tmux_question_id() {
+    local id_re='"tool_use_id"[[:space:]]*:[[:space:]]*"([A-Za-z0-9_-]+)"'
+    if [[ "$1" =~ $id_re ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    else
+        printf '%s' "-"
+    fi
+}
+
+# The wait of pane $2 is over. If another pane of the window left a flag for its
+# own approval, keep the window waiting for that pane, with the badge it has,
+# and watch the pane for an answer that emits no hook. Fails when there is no
+# such pane. Only approvals during a question leave a flag beside another
+# pane's. One that was already resolved keeps the window waiting until its pane
+# works again or its next event.
+tmux_wait_hand_over_locked() {
+    local window_id="$1" pane_id="$2" path flag other
+    path="$(tmux_resume_flag_path "$window_id")"
+    for flag in "$path".%*; do
+        other="${flag##*.}"
+        [[ -e "$flag" && "$other" != "$pane_id" ]] || continue
+        [[ "$(tmux display-message -p -t "$other" '#{window_id}' 2>/dev/null)" == "$window_id" ]] || continue
+        tmux set-option -w -t "$window_id" @code_notify_resume_pending "$(date +%s)" \; \
+            set-option -wu -t "$window_id" @code_notify_question 2>/dev/null
+        # Like any pause, watched only with the running indicator enabled.
+        if tmux_running_enabled; then
+            tmux set-option -w -t "$window_id" @code_notify_pause_fp "$other" 2>/dev/null
+        fi
+        rm -f "$path.$pane_id" 2>/dev/null
+        return 0
+    done
+    return 1
+}
+
+# With the running indicator disabled, starting work clears the badge without
+# a full transition. Drop the wait behind that badge too, or every later tool
+# hook would find its flag and take the slow path.
+tmux_wait_clear_current() {
+    local wait_state window_id
+    [[ -n "${TMUX:-}" && -n "${TMUX_PANE:-}" ]] || return 0
+    wait_state=$(tmux display-message -p -t "$TMUX_PANE" \
+        '#{window_id}|#{@code_notify_resume_pending}|#{@code_notify_question}' 2>/dev/null)
+    window_id="${wait_state%%|*}"
+    [[ "$window_id" =~ ^@[0-9]+$ && "$wait_state" != "$window_id||" ]] || return 0
+    tmux set-option -wu -t "$window_id" @code_notify_resume_pending \; \
+        set-option -wu -t "$window_id" @code_notify_question 2>/dev/null
+    tmux_resume_flag_clear "$window_id"
     return 0
 }
 
@@ -4206,14 +4351,37 @@ tmux_running_resume_after_input() {
 # their own (the resume poll's run-shell payload). Skips agent-exit tracking —
 # there is no hook-process ancestry to resolve a PID from here; the next real
 # hook event re-tracks, and the TTL sweep covers runs that never get one.
+#
+# $2 is the pause epoch the poll acted on, $3 the pane it watched and $4 the
+# snapshot it compared. A question, a later pause or a hand-over can take the
+# window over while a poll tick is in flight, and that tick says nothing about
+# the new wait. Fails when the window still waits for a watched pane.
 tmux_running_resume_window() {
-    local window_id="$1"
+    local window_id="$1" expected_pending="${2:-}" pane_id="${3:-}" expected_pause_fp="${4:-}"
     tmux_running_enabled || return 0
     [[ "$window_id" =~ ^@[0-9]+$ ]] || return 0
     local transition_lock transition_token spinner=0
     tmux_running_transition_lock_acquire "$window_id" || return 0
     transition_lock="$TMUX_RUNNING_TRANSITION_LOCKDIR"
     transition_token="$TMUX_RUNNING_TRANSITION_LOCKTOKEN"
+    if [[ -n "$(tmux show-options -wqv -t "$window_id" @code_notify_question 2>/dev/null)" ]]; then
+        # Drop a snapshot that the tick may have written back.
+        tmux set-option -wu -t "$window_id" @code_notify_pause_fp 2>/dev/null
+        tmux_running_transition_lock_release "$transition_lock" "$transition_token"
+        return 0
+    fi
+    if [[ -n "$expected_pending" ]] &&
+        [[ "$(tmux show-options -wqv -t "$window_id" @code_notify_resume_pending 2>/dev/null)" != "$expected_pending" ]]; then
+        tmux_running_transition_lock_release "$transition_lock" "$transition_token"
+        return 1
+    fi
+    if [[ -n "$pane_id" ]]; then
+        if [[ "$(tmux show-options -wqv -t "$window_id" @code_notify_pause_fp 2>/dev/null)" != "$expected_pause_fp" ]] ||
+            tmux_wait_hand_over_locked "$window_id" "$pane_id"; then
+            tmux_running_transition_lock_release "$transition_lock" "$transition_token"
+            return 1
+        fi
+    fi
     if tmux_running_spinner_enabled; then
         spinner=1
         # Same shape as tmux_running_start: the waiting badge must not sit
@@ -4280,12 +4448,14 @@ tmux_running_cancel_input_window() {
     current_pause_fp=$(tmux show-options -wqv -t "$window_id" @code_notify_pause_fp 2>/dev/null)
     since=$(tmux show-options -wqv -t "$window_id" @code_notify_running 2>/dev/null)
     if [[ "$current_pending" != "$expected_pending" ]] ||
-        [[ "$current_pause_fp" != "$expected_pause_fp" ]] || [[ -n "$since" ]]; then
+        [[ "$current_pause_fp" != "$expected_pause_fp" ]] || [[ -n "$since" ]] ||
+        [[ -n "$(tmux show-options -wqv -t "$window_id" @code_notify_question 2>/dev/null)" ]]; then
         tmux_running_transition_lock_release "$transition_lock" "$transition_token"
         return 1
     fi
 
-    tmux set-option -wu -t "$window_id" @code_notify_resume_pending 2>/dev/null
+    tmux set-option -wu -t "$window_id" @code_notify_resume_pending \; \
+        set-option -wu -t "$window_id" @code_notify_question 2>/dev/null
     tmux_resume_flag_clear "$window_id"
     tmux set-option -wu -t "$window_id" @code_notify_pause_fp 2>/dev/null
     tmux_running_settle_disarm "$window_id"
@@ -4790,7 +4960,9 @@ tmux_resume_poll_sweep() {
             if [[ "$changed" == "1" ]]; then
                 # Second consecutive changed tick: the pane is repainting
                 # continuously, so the agent is working again.
-                tmux_running_resume_window "$window_id"
+                if ! tmux_running_resume_window "$window_id" "$pending" "$pane" "$fp"; then
+                    waiting=1
+                fi
             else
                 # First change: could be the dialog finally rendering or a
                 # focus/view repaint. Re-baseline, remember that this tick

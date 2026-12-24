@@ -3633,9 +3633,15 @@ function Test-ShouldSuppressNotification {
         return $true
     }
 
-    # Check if hook data indicates auto-acceptance
+    # Check if hook data indicates auto-acceptance. Only a top-level flag
+    # counts: a tool argument of the same name must not hide an approval.
     if ($HookData -and $HookData -match '"autoAccepted"\s*:\s*true') {
-        return $true
+        try {
+            $accepted = ($HookData | ConvertFrom-Json -ErrorAction Stop).autoAccepted
+            if ($accepted -is [bool] -and $accepted) {
+                return $true
+            }
+        } catch { }
     }
 
     return $false

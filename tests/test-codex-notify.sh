@@ -357,7 +357,7 @@ if command -v tmux >/dev/null 2>&1; then
         [[ $(running_state) == "$running" ]] || fail "async question interrupted the running indicator"
         codex_question "$blocking"
         [[ $(running_state) =~ ^\|[0-9]+$ ]] || fail "blocking question did not pause: $(running_state)"
-        bash "$NOTIFIER" PostToolUse codex
+        printf '%s' "${blocking/PreToolUse/PostToolUse}" | bash "$NOTIFIER" PostToolUse codex
         [[ $(running_state) =~ ^[0-9]+\|$ ]] || fail "answer did not resume: $(running_state)"
         pass "Codex keeps running for async questions and pauses until a blocking answer"
 
@@ -406,7 +406,7 @@ if command -v tmux >/dev/null 2>&1; then
         turn_event Interrupt second
         [[ $(running_state) =~ ^\|[0-9]+$ ]] || fail "late interrupt cleared an active question"
         turn_event Interrupt third
-        bash "$NOTIFIER" PostToolUse codex
+        printf '%s' "${blocking/PreToolUse/PostToolUse}" | bash "$NOTIFIER" PostToolUse codex
         [[ $(running_state) == '|' ]] || fail "interrupted question resumed"
         [[ -z $(tmux display-message -p '#{@code_notify_badged_name}') ]] || fail "stale question badge"
         printf '%s' '{"hook_event_name":"UserPromptSubmit","agent_id":42}' | bash "$NOTIFIER" UserPromptSubmit codex

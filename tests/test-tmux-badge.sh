@@ -141,6 +141,11 @@ case "$cmd" in
                     "$(cat "$FAKE_TMUX_STATE/${w}.@code_notify_resume_pending" 2>/dev/null)" \
                     "$(cat "$FAKE_TMUX_STATE/${w}.@code_notify_running" 2>/dev/null)"
                 ;;
+            '#{@code_notify_resume_pending}|#{@code_notify_question}')
+                printf '%s|%s\n' \
+                    "$(cat "$FAKE_TMUX_STATE/${target}.@code_notify_resume_pending" 2>/dev/null)" \
+                    "$(cat "$FAKE_TMUX_STATE/${target}.@code_notify_question" 2>/dev/null)"
+                ;;
             '#{window_id}|#{@code_notify_running}|#{@code_notify_run_gen}|#{@code_notify_dialog_ctx}')
                 w="${FAKE_TMUX_PANE_WINDOW-@2}"
                 printf '%s|%s|%s|%s\n' "$w" \

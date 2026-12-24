@@ -151,6 +151,10 @@ try {
         Assert-Notify "approval $round" '{"hook_event_name":"PermissionRequest","notification_type":"quota_auto_resume_stale","tool_input":{"command":"echo idle_prompt"}}' '^notification\|permission_prompt\|'
     }
 
+    # Only a top-level autoAccepted flag silences an alert.
+    Assert-Notify "autoAccepted argument" '{"hook_event_name":"PermissionRequest","tool_name":"mcp__demo__send","tool_input":{"autoAccepted":true}}' '^notification\|permission_prompt\|'
+    if (Invoke-Notify '{"hook_event_name":"PermissionRequest","autoAccepted": true}') { throw "an automatically accepted event should stay silent" }
+
     # Some error classes have wording that names the cause; the others stay general.
     $causes = @{
         authentication_failed = "could not authenticate"
